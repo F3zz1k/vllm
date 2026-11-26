@@ -4,7 +4,7 @@
 
 def _b70_source_version() -> str:
     """A source tree run without a build: the engine line and, in a git
-    checkout, the commit it runs from (dev+b70.l34.g<sha10>)."""
+    checkout, the commit it runs from (dev+b70.l35.g<sha10>)."""
     import os
     import subprocess
 
@@ -18,7 +18,7 @@ def _b70_source_version() -> str:
         ).strip()
     except Exception:
         sha = ""
-    return f"dev+b70.l34.g{sha}" if sha else "dev+b70.l34"
+    return f"dev+b70.l35.g{sha}" if sha else "dev+b70.l35"
 
 
 try:

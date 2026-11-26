@@ -1346,7 +1346,7 @@ def get_nvcc_cuda_version() -> Version:
     return nvcc_cuda_version
 
 
-B70_LINE = "l34"
+B70_LINE = "l35"
 
 
 def _b70_version(version: str) -> str:
@@ -1376,7 +1376,7 @@ def get_vllm_version() -> str:
 
     version = get_version(git_describe_command=VLLM_GIT_DESCRIBE_COMMAND)
     # B70: the built artifact names its engine line and the commit it was built
-    # from, e.g. 0.20.2.dev307+b70.l34.g0123456789.xpu.
+    # from, e.g. 0.34.1.dev307+b70.l35.g0123456789.xpu.
     version = _b70_version(version)
     os.environ["SETUPTOOLS_SCM_PRETEND_VERSION"] = version
     version = get_version(
