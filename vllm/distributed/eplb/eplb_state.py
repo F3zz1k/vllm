@@ -62,6 +62,7 @@ from .eplb_trace import ExpertLoadTracer
 from .eplb_utils import CpuGpuEvent
 from .expert_weights import (
     ExpertMover,
+    ExpertWeight,
     expert_mover,
     fast_slot_count,
     new_expert_buffer,
@@ -399,13 +400,20 @@ class EplbModelState:
             )
         else:
             assert result.transfer_metadata is not None
+            weights = self.model.expert_weights[result.layer_idx]
+            new_indices = result.new_physical_to_logical_map.numpy()
             move_from_buffer(
-                expert_weights=self.model.expert_weights[result.layer_idx],
+                expert_weights=weights,
                 expert_weights_buffers=self.expert_buffer,
                 transfer_metadata=result.transfer_metadata,
-                new_indices=result.new_physical_to_logical_map.numpy(),
+                new_indices=new_indices,
                 ep_rank=ep_rank,
             )
+            changed, card_bytes = _moved_rows(
+                weights, result.transfer_metadata.is_unchanged, new_indices, ep_rank
+            )
+            cost["changed"] = cost.get("changed", 0.0) + changed
+            cost["card_bytes"] = cost.get("card_bytes", 0.0) + card_bytes
 
         self._commit_eplb_maps_for_layer(
             result.new_physical_to_logical_map,
@@ -467,6 +475,28 @@ MOVE_COST_FIELDS = (
     "verify_ms",
 )
 """The per-move phase counters; see `EplbState._emit_move_cost`."""
+
+
+def _moved_rows(
+    weights: Sequence[ExpertWeight],
+    is_unchanged: np.ndarray,
+    new_indices: np.ndarray,
+    ep_rank: int,
+) -> tuple[int, float]:
+    """The local slots an EP transfer rewrote (their expert changed and they
+    hold one now), and the bytes written into the device tier's rows of
+    them: every row of a plain expert tensor, the fast tier's of a tiered
+    one."""
+    num_local = is_unchanged.shape[0]
+    base = ep_rank * num_local
+    new_local = new_indices[base : base + num_local]
+    rows = np.flatnonzero(~is_unchanged & (new_local != -1))
+    fast = fast_slot_count(weights)
+    card_rows = rows.size if fast is None else int((rows < fast).sum())
+    row_bytes = sum(
+        int(torch.Size(w.shape[1:]).numel()) * w.element_size() for w in weights
+    )
+    return int(rows.size), float(card_rows * row_bytes)
 
 
 class EplbState:
