@@ -58,6 +58,7 @@ def test_prepare_attn_forwards_positions(monkeypatch: pytest.MonkeyPatch) -> Non
     state.prefix_caching = False
     state._use_replayssm_trackers = False
     state.recoverssm = None
+    state.provenance = None
 
     positions = torch.tensor([1536], dtype=torch.int64)
     input_batch = SimpleNamespace(
@@ -126,6 +127,7 @@ def test_padded_prompt_tail_builds_as_spec_decode(
     state.prefix_caching = False
     state._use_replayssm_trackers = False
     state.recoverssm = None
+    state.provenance = None
     state.num_accepted_tokens_gpu = torch.ones(4, dtype=torch.int32)
 
     # A verify decode, a padded prompt tail (128 of 129 prompt tokens already
@@ -191,6 +193,7 @@ def _mamba_hybrid_state(num_speculative_tokens: int) -> MambaHybridModelState:
     state.prefix_caching = False
     state._use_replayssm_trackers = False
     state.recoverssm = None
+    state.provenance = None
     # A request that accepted 3 drafts (plus the bonus token) on the previous
     # step; the others have never had a draft accepted.
     state.num_accepted_tokens_gpu = torch.tensor([4, 1, 1], dtype=torch.int32)
@@ -502,6 +505,7 @@ def test_postprocess_state_scalar_with_int32_mapping(
     state.prefix_caching = False
     state._use_replayssm_trackers = False
     state.recoverssm = None
+    state.provenance = None
     state._mamba_ctx = None
     idx_mapping = torch.tensor([2, -1, 0], dtype=torch.int32, device=GPU_DEVICE)
 
@@ -519,6 +523,7 @@ def test_flashinfer_replayssm_prefix_uses_original_accepted_counts() -> None:
     state.prefix_caching = True
     state._use_replayssm_trackers = True
     state.recoverssm = None
+    state.provenance = None
     state.num_accepted_tokens_gpu = torch.ones(4, dtype=torch.int32, device="cuda")
     state._mamba_state_idx_gpu = torch.zeros(4, dtype=torch.int32, device="cuda")
     state._is_prefilling_gpu = torch.zeros(4, dtype=torch.bool, device="cuda")
