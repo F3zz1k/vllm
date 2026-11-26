@@ -19,7 +19,15 @@ from vllm.distributed.eplb.policy import IncrementalEplbPolicy
 from vllm.model_executor.offloader import expert_tier_store as tstore
 from vllm.v1 import runtime_debug
 
-from .eplb_single_rank import _Event, physical_rows_hold, plan
+from .eplb_single_rank import (
+    FakeMoEModel,
+    LocalOnlyCommunicator,
+    _Event,
+    add_model,
+    physical_rows_hold,
+    plan,
+    single_rank_eplb,
+)
 from .test_eplb_runtime_control import _eplb, _model_state, _run_steps
 from .test_eplb_store_tiers import _build, _holds, _run_async_cycle, _window
 
@@ -282,3 +290,42 @@ def test_min_imbalance_skips_an_async_rearrangement_before_the_worker(
     for t, b in zip(env.tiers, before):
         assert (t.placement.tier == b).all()
     tstore.reset_sessions()
+
+
+def test_an_ep_move_counts_the_slots_it_rewrote(monkeypatch):
+    """The buffer path (no expert mover): the move line's `experts changed`
+    and `MiB copied to card rows` count the slots the transfer rewrote."""
+    from vllm.distributed.eplb.rebalance_execute import (
+        AsyncEplbLayerResult,
+        move_to_buffer,
+    )
+
+    state = single_rank_eplb(monkeypatch, use_async=True)
+    model = FakeMoEModel(num_layers=1, num_logical=4, num_redundant=1)
+    add_model(state, model)
+    model_state = _model_state(state)
+    old = model_state.physical_to_logical_map[0].numpy().copy()
+    new = old.copy()
+    new[-1] = (old[-1] + 1) % 4  # the spare slot replicates another expert
+    meta = move_to_buffer(
+        num_local_experts=len(old),
+        old_indices=old,
+        new_indices=new,
+        expert_weights=model.weights[0],
+        expert_weights_buffers=model_state.expert_buffer,
+        stream=None,
+        ep_rank=0,
+        communicator=LocalOnlyCommunicator(),  # type: ignore[arg-type]
+        layer_idx=0,
+    )
+    model_state.pending_result = AsyncEplbLayerResult(
+        layer_idx=0,
+        new_physical_to_logical_map=torch.from_numpy(new),
+        transfer_metadata=meta,
+        consumed_event=_Event(),  # type: ignore[arg-type]
+    )
+    model_state._move_to_workspace(ep_rank=0)
+    assert model_state.move_cost["changed"] == 1
+    # one row of each float32 tensor (8 and 4 elements)
+    assert model_state.move_cost["card_bytes"] == (8 + 4) * 4
+    assert physical_rows_hold(model, state)

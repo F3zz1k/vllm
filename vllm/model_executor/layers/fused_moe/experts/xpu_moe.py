@@ -4,6 +4,7 @@ import copy
 import enum
 import functools
 import inspect
+import itertools
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, cast
 
@@ -59,6 +60,10 @@ if current_platform.is_xpu():
 
 
 _STAGED_FIELDS = ("w13", "w2", "gemm1_wei_scales", "gemm2_wei_scales")
+
+# XpuFusedMoe objects built in this process (`XPUExperts._build_impl`): one
+# per MoE layer at load, one more per rebuild.
+_IMPL_BUILDS = itertools.count(1)
 
 
 def staged_impl(impl: "XpuFusedMoe", num_tokens: int, slot: str) -> "XpuFusedMoe":
@@ -741,7 +746,9 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         topk: int,
         activation: MoEActivation,
         expert_map: torch.Tensor | None,
+        layer_name: str | None = None,
     ) -> None:
+        rebuild = self.fused_moe_impl is not None
         # The tensors as handed in, before any view: apply() rebuilds when it
         # is handed other ones (a weight reload).
         self._weight_bindings = (w1, w2)
@@ -767,6 +774,16 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             ep_size=self.moe_config.ep_size,
             expert_map=expert_map,
             gemm1_clamp_limit=self.gemm1_clamp_limit,
+        )
+        # Off the forward path: once per layer at load, again only on a
+        # rebuild, so the lines count the builds.
+        logger.info(
+            "XPU fused MoE built for %s (%s): build %d in this process, "
+            "%d local experts.",
+            layer_name or getattr(self._layer, "layer_name", None) or "a layer",
+            "rebuild, new weight tensors" if rebuild else "first build",
+            next(_IMPL_BUILDS),
+            self.moe_config.num_local_experts,
         )
 
     def _tier_impls(self, w1: torch.Tensor, w2: torch.Tensor, topk: int):
@@ -805,6 +822,7 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             self.moe_config.experts_per_token,
             self.moe_config.activation,
             getattr(layer, "expert_map", None),
+            layer_name=getattr(layer, "layer_name", None),
         )
 
     def workspace_shapes(
