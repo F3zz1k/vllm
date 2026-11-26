@@ -79,7 +79,7 @@ class Sampler:
 
         self.logprob_token_ids_state = LogprobTokenIdsState(max_num_reqs, device)
         self.thinking_budget_state = ThinkingBudgetState(
-            req_states, vllm_config.reasoning_config
+            req_states, vllm_config.reasoning_config, vllm_config.model_config
         )
         self.trace_replay_state = (
             TraceReplayState(req_states) if enable_trace_replay else None
