@@ -118,10 +118,11 @@ def _make_core(executor, scheduler, *, resize_to=None) -> EngineCoreProc:
     core._deferred_inputs = deque()
     core.batch_queue_size = 2
     core.batch_queue = deque(maxlen=2)
+    core.deferred_step = None
     core.is_pooling_model = False
     core.is_mm_encoder_only = False
     core.num_executed_steps = 0
-    core.log_stats = False
+    core.collect_stats = False
     core.vllm_config = SimpleNamespace(
         observability_config=SimpleNamespace(enable_logging_iteration_details=False),
         cache_config=SimpleNamespace(

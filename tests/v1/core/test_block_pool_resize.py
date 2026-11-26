@@ -9,10 +9,11 @@ from tests.v1.core.utils import create_requests, create_scheduler
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
+    KVCacheGroup,
     KVCacheTensor,
 )
 from vllm.v1.outputs import ModelRunnerOutput
@@ -88,7 +89,7 @@ def test_prefix_cache_reset_sees_the_grown_pool():
 
 
 def _kv_cache_config(num_blocks: int) -> KVCacheConfig:
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=BLOCK_SIZE, num_kv_heads=1, head_size=1, dtype=torch.float32
     )
     return KVCacheConfig(
@@ -101,7 +102,9 @@ def _kv_cache_config(num_blocks: int) -> KVCacheConfig:
                 block_stride=spec.page_size_bytes,
             )
         ],
-        kv_cache_groups=[KVCacheGroupSpec(["layer"], spec)],
+        kv_cache_groups=[
+            KVCacheGroup.from_layers({"layer": FullAttentionManager.layer_config(spec)})
+        ],
     )
 
 

@@ -16,6 +16,7 @@ import vllm.distributed.eplb.eplb_state as eplb_state_mod
 from vllm.config import ParallelConfig
 from vllm.config.parallel import EPLBConfig
 from vllm.distributed.eplb.eplb_state import EplbState
+from vllm.distributed.eplb.policy import EplbStats
 from vllm.model_executor.models.interfaces import MixtureOfExperts
 
 
@@ -118,7 +119,7 @@ def single_rank_eplb(
     monkeypatch.setattr(
         eplb_state_mod,
         "create_eplb_communicator",
-        lambda **kwargs: LocalOnlyCommunicator(),
+        lambda *args, **kwargs: LocalOnlyCommunicator(),
     )
     monkeypatch.setattr(eplb_state_mod, "hash_config_cached", lambda config: "model")
     monkeypatch.setattr(torch, "Event", _Event)
@@ -142,3 +143,14 @@ def physical_rows_hold(model: FakeMoEModel, state: EplbState) -> bool:
                 if not torch.equal(t[slot], expert_row(layer, logical, t.shape[1])):
                     return False
     return True
+
+
+def plan(policy, weight, num_replicas, num_groups, num_nodes, num_ranks, old=None):
+    """`policy`'s placement for `weight` (a policy class or instance; the
+    planning arguments in the order the policies took them before
+    `EplbStats`)."""
+    if isinstance(policy, type):
+        policy = policy()
+    return policy.rebalance_experts(
+        EplbStats(weight, num_replicas, num_groups, num_nodes, num_ranks), old
+    )

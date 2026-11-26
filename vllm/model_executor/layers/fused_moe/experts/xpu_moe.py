@@ -4,7 +4,8 @@ import copy
 import enum
 import functools
 import inspect
-from typing import Any
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 
@@ -18,6 +19,10 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     FusedMoEParallelConfig,
     FusedMoEQuantConfig,
+)
+from vllm.model_executor.layers.fused_moe.experts.lora_context import MoELoRAContext
+from vllm.model_executor.layers.fused_moe.experts.lora_experts_mixin import (
+    LoRAExpertsMixin,
 )
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
@@ -45,6 +50,9 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
 logger = init_logger(__name__)
+
+if TYPE_CHECKING:
+    from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 
 if current_platform.is_xpu():
     from vllm_xpu_kernels.fused_moe_interface import XpuFusedMoe
@@ -631,7 +639,7 @@ def ep_ids_contract_for(moe_config: FusedMoEConfig) -> EPIdsContract:
     return contract
 
 
-class XPUExperts(mk.FusedMoEExpertsModular):
+class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
     # Extra keyword arguments for every XpuFusedMoe.apply call.
     impl_apply_kwargs: dict = {}
     # Expert slots in device and host tiers, set by ExpertTiers.finalize.
@@ -646,6 +654,11 @@ class XPUExperts(mk.FusedMoEExpertsModular):
     # apply() reads the weights of the XpuFusedMoe it builds on first use, and
     # stages those itself (staged_impl).
     reads_weight_args = False
+    # The weights the XpuFusedMoe was built from (_build_impl) and the layer
+    # whose quant config refreshes it on a rebuild; set in __init__, with
+    # class defaults for instances built without it.
+    _weight_bindings: tuple[torch.Tensor, torch.Tensor] | None = None
+    _layer: "RoutedExperts | None" = None
 
     def __init__(
         self,
@@ -662,6 +675,9 @@ class XPUExperts(mk.FusedMoEExpertsModular):
         )
         self.gemm1_clamp_limit = quant_config.gemm1_clamp_limit
         self.fused_moe_impl: XpuFusedMoe | None = None
+        self._weight_bindings: tuple[torch.Tensor, torch.Tensor] | None = None
+        self._layer: RoutedExperts | None = None
+        self._lora_ones = torch.empty(0)
         is_xe2_or_xe3 = torch.ops._xpu_C.is_xe2_arch() or torch.ops._xpu_C.is_xe3_arch()
         self._expects_unquantized_inputs = is_xe2_or_xe3
         self.ep_contract = ep_ids_contract_for(moe_config)
@@ -726,6 +742,9 @@ class XPUExperts(mk.FusedMoEExpertsModular):
         activation: MoEActivation,
         expert_map: torch.Tensor | None,
     ) -> None:
+        # The tensors as handed in, before any view: apply() rebuilds when it
+        # is handed other ones (a weight reload).
+        self._weight_bindings = (w1, w2)
         if (
             self.quant_config is not None
             and self.quant_config.weight_quant_dtype == "mxfp4"
@@ -804,6 +823,33 @@ class XPUExperts(mk.FusedMoEExpertsModular):
         output = (M, K)
         return (workspace1, workspace2, output)
 
+    def _weights_match(self, w1: torch.Tensor, w2: torch.Tensor) -> bool:
+        return (
+            self.fused_moe_impl is not None
+            and self._weight_bindings is not None
+            and w1 is self._weight_bindings[0]
+            and w2 is self._weight_bindings[1]
+        )
+
+    def initialize_weights(
+        self,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk: int,
+        activation: MoEActivation,
+        expert_map: torch.Tensor | None,
+    ) -> None:
+        """Reuse the provider while its source weight bindings remain unchanged."""
+        if self._weights_match(w1, w2):
+            return
+        if self._layer is not None:
+            quant_config = self._layer.quant_method.get_fused_moe_quant_config(
+                self._layer
+            )
+            assert quant_config is not None
+            self.quant_config = quant_config
+        self._build_impl(w1, w2, topk, activation, expert_map)
+
     def apply(
         self,
         output: torch.Tensor,
@@ -822,12 +868,23 @@ class XPUExperts(mk.FusedMoEExpertsModular):
         expert_tokens_meta: mk.ExpertTokensMetadata | None,
         apply_router_weight_on_input: bool,
     ):
+        if apply_router_weight_on_input and self.moe_config.is_lora_enabled:
+            raise NotImplementedError(
+                "XPU MoE LoRA requires routing weights on the output."
+            )
         if self.tiers is not None:
+            if self._lora_context is not None:
+                raise NotImplementedError(
+                    "XPU MoE LoRA does not run on tiered experts."
+                )
             self._apply_tiered(output, hidden_states, w1, w2, topk_weights, topk_ids)
             return
-        if self.fused_moe_impl is None:
-            # Methods that skip finalize_weight_storage build it on first use.
-            self._build_impl(w1, w2, topk_ids.size(-1), activation, expert_map)
+        if self.fused_moe_impl is None or (
+            self._weight_bindings is not None and not self._weights_match(w1, w2)
+        ):
+            # Built here when finalize_weight_storage did not run, and rebuilt
+            # when a weight reload binds new tensors.
+            self.initialize_weights(w1, w2, topk_ids.size(-1), activation, expert_map)
         assert self.fused_moe_impl is not None
         impl = staged_impl(self.fused_moe_impl, hidden_states.size(0), "experts")
         ep_kwargs: dict = {}
@@ -858,6 +915,9 @@ class XPUExperts(mk.FusedMoEExpertsModular):
                 ep_kwargs = {"ids_valid": True, "rows_per_expert": rows_per_expert}
             else:
                 topk_ids = torch.where(topk_ids < 0, sentinel, topk_ids)
+        hooks = self._lora_apply_hooks(
+            hidden_states, w1, w2, topk_weights, topk_ids, expert_map
+        )
         if self.moe_config.ep_size > 1 and self._combine_mode(a1q_scale) == "exact":
             captured = _Captured()
             impl.apply(
@@ -882,6 +942,7 @@ class XPUExperts(mk.FusedMoEExpertsModular):
             **self.impl_apply_kwargs,
             **ep_kwargs,
             **entry,
+            **hooks,
         )
         if "shared" in entry:
             rows = entry_rows.current()
@@ -1176,8 +1237,108 @@ class XPUExperts(mk.FusedMoEExpertsModular):
             if host_out is not None:
                 output.add_(host_out)
 
+    def _lora_apply_hooks(
+        self,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        expert_map: torch.Tensor | None,
+    ) -> dict[str, Callable[..., None]]:
+        """The LoRA hooks of one apply, or {} without a LoRA context. They take
+        the fused MoE's activation and output hooks, which the W4A8 path and
+        the per-expert combines (VLLM_XPU_MOE_COMBINE) do not offer."""
+        ctx = self._lora_context
+        if ctx is None:
+            return {}
+        if self.impl_apply_kwargs.get("w4a8"):
+            raise NotImplementedError("XPU MoE LoRA does not run on W4A8 experts.")
+        if self.combine_mode != "split":
+            raise NotImplementedError(
+                f"XPU MoE LoRA needs VLLM_XPU_MOE_COMBINE=split, not "
+                f"{self.combine_mode}."
+            )
+        return self._lora_hooks(
+            ctx, hidden_states, w1, w2, topk_weights, topk_ids, expert_map
+        )
+
+    def _lora_hooks(
+        self,
+        ctx: MoELoRAContext,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        expert_map: torch.Tensor | None,
+    ) -> dict[str, Callable[..., None]]:
+        """Builds XpuFusedMoe hooks that add the LoRA deltas in place.
+
+        gemm1_output / act_output / gemm2_output hold one row per
+        (token, topk) pair grouped by expert; `row_map` gives each pair's
+        row (-1 for skipped pairs), so the LoRA kernels read and accumulate
+        into those rows directly.
+        """
+        num_tokens, top_k = topk_ids.shape
+        # XpuFusedMoe stores bf16 weights as [E, K, N]; the LoRA config
+        # lookup expects the loaded [E, N, K] shapes.
+        w1 = w1.transpose(-1, -2)
+        w2 = w2.transpose(-1, -2)
+        # moe_gather applies the routing weights to base and LoRA outputs.
+        if self._lora_ones.shape[0] < num_tokens:
+            self._lora_ones = torch.ones_like(topk_weights)
+        unweighted = self._lora_ones[:num_tokens]
+        w13_meta: tuple = ()
+
+        def activation_hook(gemm1_output: torch.Tensor, row_map: torch.Tensor):
+            nonlocal w13_meta
+            w13_meta = self.apply_w13_lora(
+                ctx,
+                y=gemm1_output,
+                x=hidden_states,
+                topk_ids=topk_ids,
+                topk_weights=unweighted,
+                expert_map=expert_map,
+                w1=w1,
+                w2=w2,
+                num_tokens=num_tokens,
+                top_k_num=top_k,
+                row_map=row_map.view(-1),
+            )
+
+        def output_hook(
+            gemm2_output: torch.Tensor,
+            act_output: torch.Tensor,
+            row_map: torch.Tensor,
+        ):
+            sorted_token_ids, expert_ids, num_tokens_post_padded, token_lora_map = (
+                w13_meta
+            )
+            self.apply_w2_lora(
+                ctx,
+                y=gemm2_output.view(num_tokens, top_k, -1),
+                x=act_output,
+                topk_weights=unweighted,
+                sorted_token_ids_lora=sorted_token_ids,
+                expert_ids_lora=expert_ids,
+                num_tokens_post_padded_lora=num_tokens_post_padded,
+                token_lora_mapping=token_lora_map,
+                num_tokens=num_tokens,
+                w1=w1,
+                w2=w2,
+                top_k_num=top_k,
+                row_map=row_map.view(-1),
+            )
+
+        return dict(activation_hook=activation_hook, output_hook=output_hook)
+
 
 class XPUExpertsFp8(XPUExperts):
+    @staticmethod
+    def supports_lora() -> bool:
+        return False
+
     def __init__(
         self,
         moe_config: FusedMoEConfig,
@@ -1202,6 +1363,19 @@ class XPUExpertsFp8(XPUExperts):
             (kFp8StaticTensorSym, kFp8DynamicTensorSym),
         ]
         return (weight_key, activation_key) in SUPPORTED_W_A
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        """Prepare layout before reload restores the captured parameter storage."""
+        self._layer = cast("RoutedExperts", layer)
+        self.initialize_weights(
+            self._layer.w13_weight,
+            self._layer.w2_weight,
+            self.moe_config.experts_per_token,
+            self._layer.activation,
+            self._layer.expert_map,
+        )
+        # Reload can restore different Parameters; post-load or first use
+        # rebinds only when those final objects differ from this preparation.
 
 
 class XPUExpertsMxFp8(XPUExpertsFp8):
@@ -1233,6 +1407,10 @@ class XPUExpertsMxFp8(XPUExpertsFp8):
 
 
 class XPUExpertsBlockFp8(XPUExperts):
+    @staticmethod
+    def supports_lora() -> bool:
+        return False
+
     def __init__(
         self,
         moe_config: FusedMoEConfig,
@@ -1270,6 +1448,10 @@ class XPUExpertsWNA16(XPUExperts):
     Pairs with `INCXPULinearMethod` for the linear layers; together they
     cover full-attn + MoE on Intel XPU end-to-end without IPEX.
     """
+
+    @staticmethod
+    def supports_lora() -> bool:
+        return False
 
     def __init__(
         self,
@@ -1376,6 +1558,10 @@ class XPUExpertsW4A8Int(XPUExpertsWNA16):
 
 
 class XPUExpertsMxFp4(XPUExperts):
+    @staticmethod
+    def supports_lora() -> bool:
+        return False
+
     def __init__(
         self,
         moe_config: FusedMoEConfig,

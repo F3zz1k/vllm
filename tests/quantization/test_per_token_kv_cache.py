@@ -56,7 +56,7 @@ FP8_MIN, FP8_MAX = get_fp8_min_max()
 # ---------------------------------------------------------------------------
 # Per-dtype quantization config
 # ---------------------------------------------------------------------------
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class QuantConfig:
     """Quantization parameters for a given cache dtype."""
 
@@ -564,7 +564,7 @@ def test_triton_unified_attention_per_token_head_scale(
         TritonAttentionImpl,
     )
     from vllm.v1.attention.ops.triton_unified_attention import unified_attention
-    from vllm.v1.kv_cache_interface import FullAttentionSpec
+    from vllm.v1.kv_cache_interface import AttentionSpec
 
     if (
         qcfg is FP8_CONFIG
@@ -687,7 +687,7 @@ def test_triton_unified_attention_per_token_head_scale(
         sliding_window=None,
         kv_cache_dtype=qcfg.kv_cache_dtype_str,
     )
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=block_size,
         num_kv_heads=num_kv_heads,
         head_size=head_size,

@@ -339,10 +339,10 @@ def test_nonresident_mode_follows_the_layers_and_settled_commits(monkeypatch):
     model_state.pending_result = object()
     monkeypatch.setattr(state, "_all_ranks_result_ready", lambda s: True)
 
-    def commit(model_state, ep_rank):
-        model_state.pending_result = None
+    def commit(self, ep_rank):
+        self.pending_result = None
 
-    monkeypatch.setattr(eplb_state_mod, "_move_to_workspace", commit)
+    monkeypatch.setattr(type(model_state), "_move_to_workspace", commit)
     state.step()
     assert rm.refreshes == 2
     assert rm.mask[1].nonzero().squeeze(1).tolist() == [5]

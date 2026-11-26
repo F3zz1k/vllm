@@ -16,6 +16,13 @@ from vllm.model_executor.layers.fused_moe.experts.xpu_moe import (
     XPUExpertsWNA16,
 )
 from vllm.model_executor.layers.fused_moe.oracle import int_wna16
+
+# Imported before `on_xpu` patches the platform: selection reaches it first
+# (the requantization-source check), and on a patched XPU platform its import
+# chain would load vllm-xpu-kernels, which a CPU host does not have.
+from vllm.model_executor.layers.quantization.online import (  # noqa: F401
+    requantization,
+)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kInt4Static,
     kInt8DynamicTokenSym,
@@ -75,7 +82,7 @@ def test_moe_activation_override_selects_w4a8(on_xpu):
 def test_override_without_the_kernel_fails_loudly(on_xpu, monkeypatch):
     monkeypatch.setattr(xpu_moe, "xpu_w4a8_moe_available", lambda: False)
     args = QuantizationConfigArgs(moe=QuantSpec(activation="int8_per_token"))
-    with pytest.raises(NotImplementedError, match="activation="):
+    with pytest.raises(NotImplementedError, match="activation_key=QuantKey"):
         _select(args)
 
 

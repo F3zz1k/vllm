@@ -82,7 +82,7 @@ def settings(state: "EplbState") -> dict[str, Any]:
         "window_size": state.expert_load_window_size,
         "max_moves_per_rank": (
             policy.max_moves_per_rank
-            if issubclass(policy, IncrementalEplbPolicy)
+            if isinstance(policy, IncrementalEplbPolicy)
             else config.max_moves_per_rank
         ),
         "policy": config.policy,
@@ -346,10 +346,12 @@ def apply_settings(state: "EplbState", changes: dict[str, Any]) -> dict[str, lis
         name = changes.get("policy", config.policy)
         moves = changes.get("max_moves_per_rank", old["max_moves_per_rank"])
         gain = changes.get("move_min_gain", config.move_min_gain)
-        policy = EPLB_POLICIES[name]
-        if issubclass(policy, IncrementalEplbPolicy):
-            policy = policy.configured(moves, gain)
-        state.policy = policy
+        policy_cls = EPLB_POLICIES[name]
+        state.policy = (
+            policy_cls.configured(moves, gain)
+            if issubclass(policy_cls, IncrementalEplbPolicy)
+            else policy_cls()
+        )
         config.policy = name
         config.max_moves_per_rank = moves
         config.move_min_gain = gain

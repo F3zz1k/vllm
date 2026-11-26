@@ -17,6 +17,7 @@ from tests.distributed.eplb_single_rank import (
     FakeMoEModel,
     add_model,
     physical_rows_hold,
+    plan,
     single_rank_eplb,
 )
 from vllm.config.parallel import EPLBConfig
@@ -65,11 +66,11 @@ def test_moves_stay_within_the_bound_and_lower_the_peak(
     layers = 6
     load = _skewed_load(layers, experts, seed=ranks + experts + redundant)
     physical = experts + redundant
-    old = DefaultEplbPolicy.rebalance_experts(
-        torch.ones(layers, experts), physical, 1, 1, ranks, None
+    old = plan(
+        DefaultEplbPolicy, torch.ones(layers, experts), physical, 1, 1, ranks, None
     )
     policy = IncrementalEplbPolicy.configured(max_moves)
-    new = policy.rebalance_experts(load, physical, 1, 1, ranks, old)
+    new = plan(policy, load, physical, 1, 1, ranks, old)
     _assert_valid(new, experts, old)
     assert _changed_per_rank(old, new, ranks) <= max_moves
     assert _rank_balance(load, new, ranks) > _rank_balance(load, old, ranks)
@@ -79,14 +80,12 @@ def test_moves_far_fewer_experts_than_the_default_policy():
     layers, experts, ranks = 8, 128, 4
     load = _skewed_load(layers, experts, seed=7)
     ident = torch.arange(experts).repeat(layers, 1)
-    default = DefaultEplbPolicy.rebalance_experts(load, experts, 1, 1, ranks, ident)
+    default = plan(DefaultEplbPolicy, load, experts, 1, 1, ranks, ident)
     # Same traffic a little later: the default policy places from scratch again.
     later = (load.double() * (1 + 0.05 * torch.randn(load.shape))).clamp_min(0)
-    default_again = DefaultEplbPolicy.rebalance_experts(
-        later.long(), experts, 1, 1, ranks, default
-    )
+    default_again = plan(DefaultEplbPolicy, later.long(), experts, 1, 1, ranks, default)
     policy = IncrementalEplbPolicy.configured(4)
-    incremental = policy.rebalance_experts(later.long(), experts, 1, 1, ranks, default)
+    incremental = plan(policy, later.long(), experts, 1, 1, ranks, default)
     moved_default = int((default_again != default).sum())
     moved_incremental = int((incremental != default).sum())
     assert moved_default > layers * experts // 2
@@ -101,12 +100,12 @@ def test_converges_towards_balance_over_rearrangements():
     policy = IncrementalEplbPolicy.configured(2)
     target = _rank_balance(
         load,
-        DefaultEplbPolicy.rebalance_experts(load, experts, 1, 1, ranks, phy2log),
+        plan(DefaultEplbPolicy, load, experts, 1, 1, ranks, phy2log),
         ranks,
     )
     balances = [_rank_balance(load, phy2log, ranks)]
     for _ in range(12):
-        phy2log = policy.rebalance_experts(load, experts, 1, 1, ranks, phy2log)
+        phy2log = plan(policy, load, experts, 1, 1, ranks, phy2log)
         balances.append(_rank_balance(load, phy2log, ranks))
     assert all(b2 >= b1 - 1e-9 for b1, b2 in zip(balances, balances[1:]))
     assert balances[-1] >= target - 0.03
@@ -116,7 +115,7 @@ def test_balanced_placement_is_left_alone():
     layers, experts, ranks = 2, 16, 4
     load = torch.full((layers, experts), 10)
     old = torch.arange(experts).repeat(layers, 1)
-    new = IncrementalEplbPolicy.rebalance_experts(load, experts, 1, 1, ranks, old)
+    new = plan(IncrementalEplbPolicy, load, experts, 1, 1, ranks, old)
     assert torch.equal(new, old)
 
 
@@ -124,8 +123,8 @@ def test_replicas_follow_the_hot_expert():
     experts, ranks, redundant = 8, 2, 2
     old = torch.tensor([[0, 1, 2, 3, 4, 5, 6, 7, 6, 7]])
     load = torch.tensor([[400, 10, 10, 10, 10, 10, 10, 10]])
-    new = IncrementalEplbPolicy.configured(2).rebalance_experts(
-        load, experts + redundant, 1, 1, ranks, old
+    new = plan(
+        IncrementalEplbPolicy.configured(2), load, experts + redundant, 1, 1, ranks, old
     )
     count = torch.bincount(new[0], minlength=experts)
     assert count[0] >= 2
@@ -135,8 +134,8 @@ def test_replicas_follow_the_hot_expert():
 def test_without_a_placement_it_places_like_the_default_policy():
     load = _skewed_load(2, 16, seed=1)
     assert torch.equal(
-        IncrementalEplbPolicy.rebalance_experts(load, 16, 1, 1, 4, None),
-        DefaultEplbPolicy.rebalance_experts(load, 16, 1, 1, 4, None),
+        plan(IncrementalEplbPolicy, load, 16, 1, 1, 4, None),
+        plan(DefaultEplbPolicy, load, 16, 1, 1, 4, None),
     )
 
 
@@ -215,11 +214,9 @@ def test_bounded_buffer_moves_every_expert_to_its_slot(redundant):
     ranks, experts, max_moves = 4, 32, 3
     physical = experts + redundant
     load = _skewed_load(1, experts, seed=11)
-    old = DefaultEplbPolicy.rebalance_experts(
-        torch.ones(1, experts), physical, 1, 1, ranks, None
-    )
-    new = IncrementalEplbPolicy.configured(max_moves).rebalance_experts(
-        load, physical, 1, 1, ranks, old
+    old = plan(DefaultEplbPolicy, torch.ones(1, experts), physical, 1, 1, ranks, None)
+    new = plan(
+        IncrementalEplbPolicy.configured(max_moves), load, physical, 1, 1, ranks, old
     )
     assert not torch.equal(old, new)
     old_np, new_np = old[0].numpy(), new[0].numpy()

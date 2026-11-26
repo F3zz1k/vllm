@@ -24,7 +24,7 @@ from vllm.models.qwen4_exp.nvidia.ops import qsa as qsa_ops
 from vllm.models.qwen4_exp.nvidia.qsa import Qwen4ExpQSAAttention
 from vllm.models.qwen4_exp.nvidia.qsa_indexer import QSAIndexer
 from vllm.models.qwen4_exp.xpu import model as xpu_model
-from vllm.v1.kv_cache_interface import FullAttentionSpec, get_kv_quant_mode
+from vllm.v1.kv_cache_interface import AttentionSpec, get_kv_quant_mode
 
 HD = 256
 
@@ -41,21 +41,22 @@ def test_draft_override_reaches_the_mtp_owner_only() -> None:
     assert fields["kv_cache_dtype"].default is None
 
 
-def _page(dtype: torch.dtype, mode: str, draft: bool) -> FullAttentionSpec:
-    return FullAttentionSpec(
+def _page(dtype: torch.dtype, mode: str) -> AttentionSpec:
+    # A draft layer's page is its spec's; draft ownership sits on the layer
+    # config and never changes the page.
+    return AttentionSpec(
         block_size=1600,
         num_kv_heads=1,
         head_size=HD,
         head_size_v=HD,
         dtype=dtype,
         kv_quant_mode=get_kv_quant_mode(mode),
-        is_draft=draft,
     )
 
 
 def test_bf16_draft_page_is_twice_the_fp8_target_page() -> None:
-    target = _page(torch.uint8, "fp8_e4m3", False)
-    draft = _page(torch.bfloat16, "auto", True)
+    target = _page(torch.uint8, "fp8_e4m3")
+    draft = _page(torch.bfloat16, "auto")
     assert draft.page_size_bytes == 2 * target.page_size_bytes
 
 
@@ -67,6 +68,8 @@ class _Owner(Qwen4ExpQSAAttention):
         self.kv_cache = torch.zeros(1)
         self.num_heads = 6
         self.head_dim = HD
+        self.index_group = None
+        self.impl = SimpleNamespace(int8_dot=0)
 
 
 class _Indexer(QSAIndexer):
@@ -77,8 +80,14 @@ class _Indexer(QSAIndexer):
         self.compressed_key_cache = SimpleNamespace(
             kv_cache=torch.zeros(1), prefix="indexer"
         )
+        self.compressed_key_cache = SimpleNamespace(
+            kv_cache=torch.zeros(1, 1, 1, 1), prefix="indexer"
+        )
         self.index_n_heads = 2
         self.index_head_dim = 128
+        self.token_topk = 32
+        self.compress_ratio = 4
+        self.topk_backend = None
 
 
 @pytest.mark.parametrize(
@@ -102,6 +111,7 @@ def test_warmup_covers_a_draft_with_its_own_dtype(
         qsa_ops, "warmup_qsa_sparse_paged_attention", fake_attention_warmup
     )
     monkeypatch.setattr(indexer_ops, "warmup_qsa_mqa_paged_decode", lambda *a, **k: ())
+    monkeypatch.setattr(indexer_ops, "use_gvr2_topk", lambda *a, **k: False)
     target = nn.ModuleList([_Indexer(), owners["t"]])
     runner = SimpleNamespace(
         kv_cache_config=SimpleNamespace(
@@ -111,22 +121,25 @@ def test_warmup_covers_a_draft_with_its_own_dtype(
                 SimpleNamespace(layer_names=["d"]),
             ]
         ),
-        input_batch=SimpleNamespace(
-            block_table=[
-                SimpleNamespace(get_device_tensor=lambda _n, g=g: f"table{g}")
-                for g in range(3)
-            ]
+        block_tables=SimpleNamespace(
+            input_block_tables=[torch.full((1, 1), g) for g in range(3)]
         ),
         max_num_reqs=4,
         max_num_tokens=16,
-        uniform_decode_query_len=4,
-        drafter=SimpleNamespace(model=nn.ModuleList([owners["d"]])),
+        decode_query_len=4,
+        speculator=SimpleNamespace(model=nn.ModuleList([owners["d"]])),
     )
+    model_config = SimpleNamespace(max_model_len=64)
     worker = SimpleNamespace(
-        get_model=lambda: target, model_runner=runner, use_v2_model_runner=False
+        get_model=lambda: target,
+        model_runner=runner,
+        model_config=model_config,
+        vllm_config=SimpleNamespace(model_config=model_config),
     )
     warmup.qwen4_exp_qsa_triton_warmup(worker)
-    want = ["table1"] + (["table2"] if len(warmed) == 2 else [])
+    want = [str(torch.full((1, 1), 1))] + (
+        [str(torch.full((1, 1), 2))] if len(warmed) == 2 else []
+    )
     assert calls == want
 
 
@@ -158,8 +171,8 @@ def test_draft_qsa_caches_use_the_resolved_block_size(draft_dtype: str) -> None:
         vllm_config=live,
         compress_ratio=4,
     )
-    assert compressed.get_kv_cache_spec(live).block_size == resolved
-    assert raw.get_kv_cache_spec(live).block_size == 8
+    assert compressed.get_kv_cache_config(live).spec.block_size == resolved
+    assert raw.get_kv_cache_config(live).spec.block_size == 8
 
 
 # --------------------------------------------------------------------------

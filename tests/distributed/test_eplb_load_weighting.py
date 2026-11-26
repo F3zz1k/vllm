@@ -112,9 +112,9 @@ def test_the_policy_and_the_state_file_see_the_weighted_load(monkeypatch, tmp_pa
     seen = []
     real = state.policy.rebalance_experts
 
-    def spy(weight, *args):
-        seen.append(weight.clone())
-        return real(weight, *args)
+    def spy(stats, *args):
+        seen.append(stats.global_expert_load_window.clone())
+        return real(stats, *args)
 
     monkeypatch.setattr(state.policy, "rebalance_experts", spy)
     _serve(state, model_state, STEPS)

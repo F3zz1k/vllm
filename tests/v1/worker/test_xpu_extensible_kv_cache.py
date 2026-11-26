@@ -21,11 +21,12 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tests.v1.core.utils import new_kv_cache_group
 from vllm.utils import extensible_tensor, vmm_driver
 from vllm.utils.extensible_tensor import ExtensibleTensor, granule_size
 from vllm.utils.vmm_driver import XpuVmmDriver
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec
+from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker import extensible_kv_cache
 from vllm.v1.worker.extensible_kv_cache import ExtensibleKVCache
@@ -247,14 +248,14 @@ def _kv_cache_config(layout: KVCacheLayout):
     from vllm.config import ModelConfig, VllmConfig
 
     # 1 MiB per layer and block, so commits cross granules.
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=1024, num_kv_heads=4, head_size=64, dtype=torch.float16
     )
     vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=1024))
     vllm_config.cache_config.kv_cache_layout = layout.name
     config = get_kv_cache_config_from_groups(
         vllm_config,
-        [KVCacheGroupSpec([f"layer.{i}" for i in range(NUM_LAYERS)], spec)],
+        [new_kv_cache_group([f"layer.{i}" for i in range(NUM_LAYERS)], spec)],
         available_memory=NUM_LAYERS * spec.page_size_bytes * NUM_BLOCKS,
     )
     assert config.num_blocks == NUM_BLOCKS
@@ -879,7 +880,8 @@ def test_rebinding_gives_views_over_the_grown_blocks_at_the_same_base(
     monkeypatch.setattr(
         extensible_kv_cache,
         "bind_kv_caches",
-        lambda committed, *args: bound.append(committed),
+        # Returns what it bound, as `bind_kv_caches` does.
+        lambda committed, *args: bound.append(committed) or committed,
     )
     runner = SimpleNamespace(
         extensible_kv_cache=kv_cache,

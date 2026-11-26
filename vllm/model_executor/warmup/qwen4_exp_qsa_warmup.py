@@ -46,6 +46,9 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
         return runner.block_tables.input_block_tables[group_id]
 
     from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import (
+        qsa_prefill_logits_width,
+        use_gvr2_topk,
+        warmup_gvr2_topk,
         warmup_qsa_mqa_paged_decode,
     )
 
@@ -62,6 +65,33 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
     )
     logger.info("Warmed up Qwen4Exp QSA decode kernels: %s.", profiles)
 
+    # Pre-compile gvr_2 so neither CUDA-graph capture nor serving compiles it.
+    block_topk = indexer.token_topk // indexer.compress_ratio
+    decode_width = (
+        block_table_for(indexer.compressed_key_cache.prefix).shape[1] * k_cache.shape[1]
+    )
+    prefill_width = qsa_prefill_logits_width(
+        worker.vllm_config.model_config.max_model_len,
+        indexer.compress_ratio,
+        decode_width,
+    )
+    # prefill_width is float4-aligned, so this only checks platform and k.
+    if use_gvr2_topk(indexer.topk_backend, block_topk, prefill_width):
+        warmup_gvr2_topk(
+            indexer.topk_backend,
+            block_topk,
+            decode_width=decode_width,
+            max_decode_rows=runner.max_num_reqs * runner.decode_query_len,
+            prefill_width=prefill_width,
+        )
+        logger.info(
+            "Warmed up Qwen4Exp QSA gvr_2 top-k (k=%d, decode width %d, "
+            "prefill width %d).",
+            block_topk,
+            decode_width,
+            prefill_width,
+        )
+
     from vllm.models.qwen4_exp.nvidia.ops.qsa import (
         warmup_qsa_sparse_paged_attention,
     )
@@ -69,7 +99,7 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
     # A draft with its own KV dtype (speculative_config.kv_cache_dtype) specializes
     # the attention kernels differently from the target.
     owners = [owner]
-    draft_model = getattr(getattr(runner, "drafter", None), "model", None)
+    draft_model = getattr(getattr(runner, "speculator", None), "model", None)
     if draft_model is not None:
         for layer in draft_model.modules():
             if (
@@ -94,6 +124,15 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
             attention.kv_cache_dtype,
             attention_profiles,
         )
+    if owner.index_group is not None:
+        hot_profiles = warmup_qsa_sparse_paged_attention(
+            owner.impl.kv_view(owner.index_group.physical_kv_cache(0)),
+            block_table_for(owner.layer_name),
+            num_query_heads=owner.num_heads,
+            selection_width=indexer.output_width,
+            physical_indices=True,
+        )
+        logger.info("Warmed up Qwen4Exp QSA HiSparse decode kernels: %s.", hot_profiles)
 
     # The fused prepare kernel takes a wider query tile above 4,096 scheduled
     # tokens, and only a step that large reaches it: run one when the step

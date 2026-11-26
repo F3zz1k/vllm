@@ -200,6 +200,8 @@ def test_interval_from_end_restarts_the_tier_count_at_a_pass_end():
         config = EPLBConfig(tier_interval=8, interval_from_end=from_end)
         state = EplbState.__new__(EplbState)
         state.parallel_config = SimpleNamespace(eplb_config=config)
+        state.is_async = True
+        state.model_states = {}
         state.expert_rearrangement_step = 5
         state.tier_step = 37
         ms = SimpleNamespace(eplb_stats=SimpleNamespace(tier_only=True), move_cost={})

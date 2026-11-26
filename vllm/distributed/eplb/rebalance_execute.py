@@ -33,7 +33,7 @@ from vllm.utils.torch_utils import async_tensor_h2d
 logger = init_logger(__name__)
 
 
-@dataclass
+@dataclass(slots=True)
 class TransferMetadata:
     """Metadata describing a completed EPLB buffer transfer."""
 
@@ -55,7 +55,7 @@ class TransferMetadata:
     row `i` stages row `i`."""
 
 
-@dataclass
+@dataclass(slots=True)
 class AsyncEplbLayerResult:
     """The result of one completed async EPLB layer transfer."""
 

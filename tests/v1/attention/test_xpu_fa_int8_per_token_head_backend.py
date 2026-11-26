@@ -21,13 +21,13 @@ from vllm.v1.attention.ops.xpu_int8_per_token_head import (
     prefill_scratch_tokens,
     split_layout_views,
 )
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVQuantMode
+from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode
 
 PLATFORM = "vllm.v1.attention.backends.flash_attn.current_platform"
 
 
 def _spec(kv_quant_mode=KVQuantMode.INT8_PER_TOKEN_HEAD, block_size=64, nkv=2):
-    return FullAttentionSpec(
+    return AttentionSpec(
         block_size=block_size,
         num_kv_heads=nkv,
         head_size=256,

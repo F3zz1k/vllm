@@ -404,6 +404,7 @@ def test_custom_ops_of_a_host_tower_take_the_cpu_path(default_vllm_config):
 
 class _Budget:
     mm_max_toks_per_item = {"image": 6}
+    encoder_cache_size = 6
 
     def get_encoder_budget(self) -> int:
         return 64

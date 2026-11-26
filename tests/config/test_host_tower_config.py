@@ -4,6 +4,7 @@
 
 import copy
 import pickle
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -161,7 +162,15 @@ def _rebuilt_as_a_worker_does(config: VllmConfig) -> VllmConfig:
 
 def _draft_overrides_applied(config: VllmConfig) -> VllmConfig:
     spec = SimpleNamespace(
-        moe_backend=None, attention_backend=None, kv_cache_dtype="auto"
+        moe_backend=None,
+        attention_backend=None,
+        kv_cache_dtype="auto",
+        draft_enable_eplb=True,
+        resolved_draft_num_redundant_experts=None,
+    )
+    spec.apply_draft_eplb_overrides = partial(
+        SpeculativeConfig.apply_draft_eplb_overrides,
+        spec,  # type: ignore[arg-type]
     )
     return SpeculativeConfig.apply_draft_overrides(spec, config)  # type: ignore[arg-type]
 

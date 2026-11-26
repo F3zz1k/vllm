@@ -28,20 +28,32 @@ import vllm.distributed.eplb.eplb_communicator as comm_mod
 from vllm.config import ParallelConfig
 from vllm.config.parallel import EPLBConfig
 from vllm.platforms import current_platform
+from vllm.platforms.interface import PlatformEnum
 
 RANKS = 4
 STALL = 3.0  # seconds without progress that count as a hang
 
 
-def _auto_communicator(monkeypatch, *, use_async: bool, xpu: bool) -> str:
-    monkeypatch.setattr(current_platform, "is_xpu", lambda: xpu)
+def _as_xpu(monkeypatch) -> None:
+    # The platform chooses and validates the communicator
+    # (`Platform.check_and_update_eplb_config`), by its `_enum`.
+    monkeypatch.setattr(type(current_platform), "_enum", PlatformEnum.XPU)
     monkeypatch.setattr("vllm.distributed.nixl_utils.is_nixl_available", lambda: False)
-    config = ParallelConfig(
+
+
+def _eplb_parallel_config(**eplb_kwargs) -> ParallelConfig:
+    return ParallelConfig(
         tensor_parallel_size=RANKS,
         enable_expert_parallel=True,
         enable_eplb=True,
-        eplb_config=EPLBConfig(use_async=use_async),
+        eplb_config=EPLBConfig(**eplb_kwargs),
     )
+
+
+def _auto_communicator(monkeypatch, *, use_async: bool, xpu: bool) -> str:
+    assert xpu, "the platform's choice is checked for XPU only"
+    _as_xpu(monkeypatch)
+    config = _eplb_parallel_config(use_async=use_async)
     return config.eplb_config.communicator
 
 
@@ -57,10 +69,11 @@ def test_auto_selection(monkeypatch, use_async, xpu, expected):
 
 
 @pytest.mark.parametrize("communicator", ["torch_xccl", "torch_nccl", "pynccl"])
-def test_device_p2p_communicators_are_refused_for_async(communicator):
+def test_device_p2p_communicators_are_refused_for_async(monkeypatch, communicator):
+    _as_xpu(monkeypatch)
     with pytest.raises(ValueError, match="multi-stream"):
-        EPLBConfig(use_async=True, communicator=communicator)
-    EPLBConfig(use_async=False, communicator=communicator)
+        _eplb_parallel_config(use_async=True, communicator=communicator)
+    _eplb_parallel_config(use_async=False, communicator=communicator)
 
 
 # Fake multi-rank: threads as ranks, a simulated in-order device per rank.

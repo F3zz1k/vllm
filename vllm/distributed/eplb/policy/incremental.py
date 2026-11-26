@@ -23,7 +23,7 @@ start) reaches balance over several rearrangements.
 import numpy as np
 import torch
 
-from .abstract import AbstractEplbPolicy
+from .abstract import AbstractEplbPolicy, EplbStats
 from .default import DefaultEplbPolicy
 
 
@@ -35,30 +35,33 @@ class IncrementalEplbPolicy(AbstractEplbPolicy):
     """Smallest reduction of the most-loaded rank's load a move must bring,
     as a fraction of the mean rank load."""
 
+    def __init__(
+        self, max_moves_per_rank: int | None = None, min_gain: float | None = None
+    ) -> None:
+        if max_moves_per_rank is not None:
+            self.max_moves_per_rank = int(max_moves_per_rank)
+        if min_gain is not None:
+            self.min_gain = float(min_gain)
+
     @classmethod
     def configured(
         cls, max_moves_per_rank: int, min_gain: float | None = None
-    ) -> type["IncrementalEplbPolicy"]:
+    ) -> "IncrementalEplbPolicy":
         """This policy with its move bound (and, when given, its smallest
         gain per swap) set."""
-        attrs: dict[str, float | int] = {"max_moves_per_rank": int(max_moves_per_rank)}
-        if min_gain is not None:
-            attrs["min_gain"] = float(min_gain)
-        return type(cls.__name__, (cls,), attrs)
+        return cls(max_moves_per_rank, min_gain)
 
-    @classmethod
     def rebalance_experts(
-        cls,
-        weight: torch.Tensor,
-        num_replicas: int,
-        num_groups: int,
-        num_nodes: int,
-        num_ranks: int,
+        self,
+        stats: EplbStats,
         old_global_expert_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """See `AbstractEplbPolicy.rebalance_experts`. Without a current
         placement of the same shape (or with empty slots) this places from
         scratch like the default policy; the move bound then does not hold."""
+        weight = stats.global_expert_load_window
+        num_replicas = stats.num_replicas
+        num_ranks = stats.num_gpus
         num_layers, num_logical = weight.shape
         if (
             old_global_expert_indices is None
@@ -66,23 +69,17 @@ class IncrementalEplbPolicy(AbstractEplbPolicy):
             or bool((old_global_expert_indices < 0).any())
             or num_replicas % num_ranks != 0
         ):
-            return DefaultEplbPolicy.rebalance_experts(
-                weight,
-                num_replicas,
-                num_groups,
-                num_nodes,
-                num_ranks,
-                old_global_expert_indices,
+            return DefaultEplbPolicy().rebalance_experts(
+                stats, old_global_expert_indices
             )
         load = weight.float().cpu().numpy().astype(np.float64)
         phy2log = old_global_expert_indices.cpu().numpy().astype(np.int64).copy()
         for layer in range(num_layers):
-            cls._improve_layer(phy2log[layer], load[layer], num_logical, num_ranks)
+            self._improve_layer(phy2log[layer], load[layer], num_logical, num_ranks)
         return torch.from_numpy(phy2log)
 
-    @classmethod
     def _improve_layer(
-        cls,
+        self,
         slots: np.ndarray,
         load: np.ndarray,
         num_logical: int,
@@ -91,7 +88,7 @@ class IncrementalEplbPolicy(AbstractEplbPolicy):
         """Improve one layer's `slots` (physical slot -> logical expert) in
         place."""
         per_rank = slots.shape[0] // num_ranks
-        budget = np.full(num_ranks, cls.max_moves_per_rank, dtype=np.int64)
+        budget = np.full(num_ranks, self.max_moves_per_rank, dtype=np.int64)
         count = np.bincount(slots, minlength=num_logical).astype(np.float64)
         if (count == 0).any():
             return  # not a valid placement to start from; leave it
@@ -105,7 +102,7 @@ class IncrementalEplbPolicy(AbstractEplbPolicy):
         mean = float(load.sum()) / num_ranks
         if mean <= 0:
             return
-        tol = cls.min_gain * mean
+        tol = self.min_gain * mean
 
         # 1. Re-target replicas towards the experts with the most load each.
         if slots.shape[0] > num_logical:
@@ -120,7 +117,7 @@ class IncrementalEplbPolicy(AbstractEplbPolicy):
                 after = load[spare] / (count[spare] - 1)
                 cold = int(spare[np.argmin(after)])
                 if max(load[hot] / (count[hot] + 1), float(after.min())) >= (
-                    per_replica[hot] * (1 - cls.min_gain)
+                    per_replica[hot] * (1 - self.min_gain)
                 ):
                     break
                 loads = rank_loads()

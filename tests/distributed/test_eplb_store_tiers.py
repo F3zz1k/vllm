@@ -32,7 +32,7 @@ from ..kernels.moe.xpu_store_harness import (
     expert_in_store,
     run,
 )
-from .eplb_single_rank import FakeMoEModel, add_model, single_rank_eplb
+from .eplb_single_rank import FakeMoEModel, add_model, plan, single_rank_eplb
 
 pytestmark = pytest.mark.skip_global_cleanup
 
@@ -249,7 +249,7 @@ def test_two_ranks_balance_by_reading_the_store(monkeypatch, tmp_path):
     old = torch.arange(E).unsqueeze(0).expand(LAYERS, -1).contiguous()
     # rank 0's experts are hot: the policy moves some of them to rank 1
     load = torch.tensor([[50, 40, 30, 20, 1, 1, 1, 1]] * LAYERS, dtype=torch.float32)
-    new = policy.rebalance_experts(load, E, 1, 1, 2, old)
+    new = plan(policy, load, E, 1, 1, 2, old)
     assert (new != old).any()
     for layer in range(LAYERS):
         prepared = {}

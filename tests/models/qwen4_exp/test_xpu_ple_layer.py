@@ -15,11 +15,12 @@ from vllm.config import VllmConfig
 from vllm.config.engram import EngramConfig
 from vllm.model_executor import parameter
 from vllm.model_executor.layers import linear
-from vllm.model_executor.layers.mamba.abstract import MambaBase
+from vllm.model_executor.layers.mamba import abstract as mamba_abstract
 from vllm.model_executor.models import config as model_configs
 from vllm.models.qwen4_exp.xpu import model as xpu_model
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends.short_conv_attn import PleShortConvAttentionMetadata
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import MambaSpec
 
 HC, HIDDEN, EMBED = 2, 8, 12
@@ -33,7 +34,7 @@ def _no_tp(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(module, "get_tensor_model_parallel_rank", lambda: 0)
 
 
-def _make_ple(mamba_cache_mode: str = "none") -> xpu_model.Qwen4ExpPLE:
+def _make_ple(enable_prefix_caching: bool = False) -> xpu_model.Qwen4ExpPLE:
     config = SimpleNamespace(
         hc_count=HC,
         hidden_size=HIDDEN,
@@ -47,7 +48,12 @@ def _make_ple(mamba_cache_mode: str = "none") -> xpu_model.Qwen4ExpPLE:
     )
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(dtype=torch.bfloat16),
-        cache_config=SimpleNamespace(mamba_cache_mode=mamba_cache_mode),
+        cache_config=SimpleNamespace(
+            enable_prefix_caching=enable_prefix_caching,
+            mamba_cache_dtype="auto",
+            mamba_block_size=16,
+            mamba_page_size_padded=None,
+        ),
         num_speculative_tokens=0,
         compilation_config=SimpleNamespace(static_forward_context={}),
         load_config=SimpleNamespace(load_format="dummy"),
@@ -90,33 +96,47 @@ def test_key_and_value_load_into_one_projection() -> None:
         assert cls.packed_modules_mapping["kv_proj"] == ["key_proj", "value_proj"]
 
 
-@pytest.mark.parametrize(("mode", "alignment"), [("align", 1), ("all", None)])
-def test_checkpoint_alignment_follows_the_cache_mode(mode, alignment) -> None:
-    assert _make_ple(mode).get_prefill_checkpoint_alignment() == alignment
+@pytest.mark.parametrize(
+    ("enable_prefix_caching", "alignment"), [(True, 1), (False, None)]
+)
+def test_checkpoint_alignment_follows_prefix_caching(
+    enable_prefix_caching, alignment
+) -> None:
+    ple = _make_ple(enable_prefix_caching)
+    assert ple.get_prefill_checkpoint_alignment() == alignment
 
 
-def test_kv_cache_spec_takes_checkpoints_when_every_layer_can(monkeypatch) -> None:
-    ple = _make_ple("align")
-    spec = MambaSpec(shapes=((4,),), dtypes=(torch.bfloat16,), block_size=16)
-    monkeypatch.setattr(MambaBase, "get_kv_cache_spec", lambda self, config: spec)
+def test_kv_cache_config_takes_checkpoints_when_every_layer_can(monkeypatch) -> None:
+    ple = _make_ple(True)
     monkeypatch.setattr(
         xpu_model, "get_mamba_prefill_checkpoint_grid", lambda config: 16
     )
     monkeypatch.setattr(
+        mamba_abstract, "get_mamba_num_speculative_blocks", lambda config: 0
+    )
+    vllm_config = cast(VllmConfig, SimpleNamespace(cache_config=ple.cache_config))
+    monkeypatch.setattr(
         xpu_model, "get_mamba_prefill_checkpoint_alignment", lambda config: None
     )
-    assert ple.get_kv_cache_spec(cast(VllmConfig, None)) is spec
+    assert ple.get_kv_cache_checkpoint_alignment(vllm_config) is None
+    params = ple.get_kv_cache_config(vllm_config).manager_config.params
+    assert params.num_prefill_checkpoint_blocks == 0
+    assert params.prefill_checkpoint_alignment is None
     monkeypatch.setattr(
         xpu_model, "get_mamba_prefill_checkpoint_alignment", lambda config: 1
     )
-    exported = ple.get_kv_cache_spec(cast(VllmConfig, None))
-    assert isinstance(exported, MambaSpec)
-    assert exported.num_prefill_checkpoint_blocks == 1
-    assert exported.prefill_checkpoint_alignment == 16
+    assert ple.get_kv_cache_checkpoint_alignment(vllm_config) == 16
+    layer_config = ple.get_kv_cache_config(vllm_config)
+    assert layer_config.manager_config.manager_cls is MambaManager
+    assert isinstance(layer_config.spec, MambaSpec)
+    params = layer_config.manager_config.params
+    assert params.enable_prefix_caching
+    assert params.num_prefill_checkpoint_blocks == 1
+    assert params.prefill_checkpoint_alignment == 16
 
 
 def test_prefill_exports_its_checkpoint(monkeypatch) -> None:
-    ple = _make_ple("align")
+    ple = _make_ple(True)
     channels = HC * HIDDEN
     ple.kv_cache = (torch.zeros(2, channels, ple.hist + 1),)
     metadata = PleShortConvAttentionMetadata.__new__(PleShortConvAttentionMetadata)

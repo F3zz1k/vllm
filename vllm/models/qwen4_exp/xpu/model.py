@@ -24,7 +24,6 @@ The attention, GDN, and MoE sub-blocks are reused verbatim from
 
 import os
 from collections.abc import Iterable, Sequence
-from dataclasses import replace
 from itertools import islice
 from typing import ClassVar
 
@@ -125,7 +124,7 @@ from vllm.v1.attention.backends.short_conv_attn import (
     PleShortConvAttentionBackend,
     PleShortConvAttentionMetadata,
 )
-from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
+from vllm.v1.kv_cache_interface import MambaSpec
 
 from ..common.ops.ple import (
     ple_conv,
@@ -455,24 +454,20 @@ class Qwen4ExpPLE(nn.Module, MambaBase):
         )
 
     def get_prefill_checkpoint_alignment(self) -> int | None:
-        return 1 if self.cache_config.mamba_cache_mode == "align" else None
+        return 1 if self.cache_config.enable_prefix_caching else None
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec | None:
-        spec = super().get_kv_cache_spec(vllm_config)
+    def get_kv_cache_checkpoint_alignment(self, vllm_config: VllmConfig) -> int | None:
         # The scheduler takes internal checkpoints only when every Mamba layer
         # can export them.
         if (
             self.get_prefill_checkpoint_alignment() is None
             or get_mamba_prefill_checkpoint_alignment(vllm_config) is None
-            or not isinstance(spec, MambaSpec)
         ):
-            return spec
+            return None
         grid = get_mamba_prefill_checkpoint_grid(vllm_config)
         # Offsets are multiples of the grid, so the window holds only inputs.
         assert grid >= self.hist
-        return replace(
-            spec, num_prefill_checkpoint_blocks=1, prefill_checkpoint_alignment=grid
-        )
+        return grid
 
     def accept_checkpoint_tensor(self, name: str, tensor: torch.Tensor) -> None:
         """Keep one ``ngram_embedding`` checkpoint tensor (``shard_<i>.weight``
@@ -1332,10 +1327,12 @@ class Qwen4ExpModel(Qwen3NextModel):
         # drafter can read the pre-mixer residual after each target step.
         # DFlash reads the auxiliary layers instead.
         spec_config = vllm_config.speculative_config
-        needs_mtp_hidden = (
-            spec_config is not None
-            and not spec_config.use_dflash()
-            and (spec_config.use_eagle() or spec_config.uses_draft_model())
+        needs_mtp_hidden = spec_config is not None and spec_config.method in (
+            "eagle",
+            "eagle3",
+            "mtp",
+            "dspark",
+            "draft_model",
         )
         if get_pp_group().is_last_rank and needs_mtp_hidden:
             self._mtp_hidden_buffer = torch.empty(
@@ -1870,7 +1867,7 @@ class Qwen4ExpForConditionalGeneration(
             self.video_pruning_rate = 0.0
             self._tokenizer = None
             self.visual = StageMissingLayer("vision_tower")
-            self._tower_model_names = []
+            self._tower_model_names = ()
         else:
             self.use_data_parallel = multimodal_config.mm_encoder_tp_mode == "data"
             self._init_video_pruning(multimodal_config)

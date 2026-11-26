@@ -19,7 +19,7 @@ from vllm.distributed.eplb.policy import IncrementalEplbPolicy
 from vllm.model_executor.offloader import expert_tier_store as tstore
 from vllm.v1 import runtime_debug
 
-from .eplb_single_rank import _Event, physical_rows_hold
+from .eplb_single_rank import _Event, physical_rows_hold, plan
 from .test_eplb_runtime_control import _eplb, _model_state, _run_steps
 from .test_eplb_store_tiers import _build, _holds, _run_async_cycle, _window
 
@@ -188,9 +188,9 @@ def test_move_min_gain_leaves_a_near_balanced_layer_alone():
     default = IncrementalEplbPolicy.configured(8)
     picky = IncrementalEplbPolicy.configured(8, 0.05)
     assert picky.min_gain == 0.05 and default.min_gain == 0.001
-    kept = picky.rebalance_experts(load, 4, 1, 1, 2, old)
+    kept = plan(picky, load, 4, 1, 1, 2, old)
     assert torch.equal(kept, old)
-    moved = default.rebalance_experts(load, 4, 1, 1, 2, old)
+    moved = plan(default, load, 4, 1, 1, 2, old)
     assert not torch.equal(moved, old)
 
 
@@ -199,7 +199,9 @@ def test_move_min_gain_leaves_a_near_balanced_layer_alone():
 
 @pytest.mark.parametrize(
     "from_end, tier_only, expect",
-    [(True, False, 0), (False, False, 7), (True, True, 7)],
+    # An async rearrangement always restarts the interval at its end (rc0);
+    # `interval_from_end` decides it for tier passes only.
+    [(True, False, 0), (False, False, 0), (True, True, 7)],
 )
 def test_the_interval_counts_from_the_end_of_a_rearrangement(
     monkeypatch, from_end, tier_only, expect

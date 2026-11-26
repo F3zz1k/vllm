@@ -76,7 +76,6 @@ def _speculator(stale_id: int, block_size: int):
         draft_kv_cache_group_ids=[0],
         block_tables=tables,
         _context_slot_mappings=context,
-        _kernel_context_slot_mappings=context.clone(),
         attn_groups=[],
     )
     speculator.forget_block_ids_from = (

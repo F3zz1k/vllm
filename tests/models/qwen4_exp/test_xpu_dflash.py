@@ -18,7 +18,8 @@ from vllm.models.qwen4_exp.common.qsa_indexer import QSARawKeyCache
 from vllm.models.qwen4_exp.xpu import model as model_module
 from vllm.models.qwen4_exp.xpu.model import Qwen4ExpModel
 from vllm.platforms import current_platform
-from vllm.v1.kv_cache_interface import CircularBufferSpec, KVCacheSpec
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
+from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 
 HC, N_EMBD, TOKENS = 4, 8, 5
 
@@ -217,7 +218,7 @@ def test_contract_refuses_other_platforms(monkeypatch) -> None:
         config_module._verify_qwen4_exp_dflash2(_spec(_draft()), TEXT)
 
 
-def _ring(num_speculative_tokens: int, block_size: int) -> KVCacheSpec:
+def _ring(num_speculative_tokens: int, block_size: int) -> KVCacheLayerConfig:
     # The layer's own cache config is a copy from before the block size
     # resolved (a draft's is); the ring must widen against the resolved one.
     cache: Any = SimpleNamespace(
@@ -230,7 +231,7 @@ def _ring(num_speculative_tokens: int, block_size: int) -> KVCacheSpec:
         num_speculative_tokens=num_speculative_tokens,
         cache_config=SimpleNamespace(block_size=block_size),
     )
-    return QSARawKeyCache.get_kv_cache_spec(cache, cast(Any, live))
+    return QSARawKeyCache.get_kv_cache_config(cache, cast(Any, live))
 
 
 @pytest.mark.parametrize(
@@ -248,8 +249,9 @@ def _ring(num_speculative_tokens: int, block_size: int) -> KVCacheSpec:
     ],
 )
 def test_ring_divides_the_block(num_speculative_tokens, block_size, capacity) -> None:
-    spec = _ring(num_speculative_tokens, block_size)
-    assert isinstance(spec, CircularBufferSpec)
+    layer_config = _ring(num_speculative_tokens, block_size)
+    assert layer_config.manager_cls is CircularBufferManager
+    spec = layer_config.spec
     assert spec.block_size == capacity
     assert block_size % spec.block_size == 0
     assert spec.block_size >= 4 + num_speculative_tokens

@@ -7,6 +7,7 @@ evens the pages by doubling the target's block size, so the scheduler's block, a
 grain of every hit, is twice the state block. Prompts below it cannot hit; others do.
 """
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -22,9 +23,14 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_kv_cache_block_sizes,
 )
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    MambaManager,
+)
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
+    KVCacheLayerConfig,
     KVCacheLayout,
     MambaSpec,
 )
@@ -53,41 +59,39 @@ def _config() -> SimpleNamespace:
 
 
 def _plan(draft_dtype: torch.dtype) -> tuple[KVCacheConfig, int, int]:
-    def attention(dtype: torch.dtype, **kwargs: object) -> FullAttentionSpec:
-        return FullAttentionSpec(
+    def attention(dtype: torch.dtype) -> AttentionSpec:
+        return AttentionSpec(
             block_size=STATE_BLOCK,
             num_kv_heads=1,
             head_size=1,
             dtype=dtype,
-            **kwargs,
+        )
+
+    def state() -> KVCacheLayerConfig:
+        # Prefix caching on a Mamba layer is the old "align" cache mode.
+        return MambaManager.layer_config(
+            MambaSpec(
+                block_size=STATE_BLOCK,
+                shapes=((1, 1),),
+                dtypes=(torch.float32,),
+                page_size_padded=target_page,
+            ),
+            enable_prefix_caching=True,
+            num_speculative_blocks=3,
         )
 
     target_page = attention(torch.uint8).page_size_bytes
-    specs = {
-        "target.0": attention(torch.uint8),
-        "target.1": attention(torch.uint8),
-        "state.0": MambaSpec(
-            block_size=STATE_BLOCK,
-            shapes=((1, 1),),
-            dtypes=(torch.float32,),
-            mamba_cache_mode="align",
-            page_size_padded=target_page,
-            num_speculative_blocks=3,
+    layer_configs = {
+        "target.0": FullAttentionManager.layer_config(attention(torch.uint8)),
+        "target.1": FullAttentionManager.layer_config(attention(torch.uint8)),
+        "state.0": state(),
+        "state.1": state(),
+        "draft": replace(
+            FullAttentionManager.layer_config(attention(draft_dtype)), is_draft=True
         ),
-        "state.1": MambaSpec(
-            block_size=STATE_BLOCK,
-            shapes=((1, 1),),
-            dtypes=(torch.float32,),
-            mamba_cache_mode="align",
-            page_size_padded=target_page,
-            num_speculative_blocks=3,
-        ),
-        "draft": attention(draft_dtype, is_draft=True),
     }
     vllm_config = _config()
-    groups = get_kv_cache_groups(vllm_config, specs)
-    for group in groups:
-        group.is_eagle_group = "draft" in group.layer_names
+    groups = get_kv_cache_groups(vllm_config, layer_configs)
     kv_cache_config = KVCacheConfig(
         num_blocks=4000, kv_cache_tensors=[], kv_cache_groups=groups
     )
@@ -102,8 +106,6 @@ def _manager(draft_dtype: torch.dtype) -> KVCacheManager:
         scheduler_block_size=scheduler_block,
         hash_block_size=hash_block,
         enable_caching=True,
-        use_eagle=False,
-        num_prefill_lookahead=LOOKAHEAD,
         num_hash_lookahead_tokens=LOOKAHEAD,
     )
 
@@ -177,7 +179,7 @@ def _prompt(length: int, seed: int = 0) -> list[int]:
 def test_bf16_draft_doubles_the_fp8_target_block() -> None:
     kv_cache_config, scheduler_block, hash_block = _plan(torch.bfloat16)
     sizes = {
-        tuple(group.layer_names): group.kv_cache_spec.block_size
+        tuple(group.layer_names): group.block_size
         for group in kv_cache_config.kv_cache_groups
     }
     assert sizes[("target.0",)] == sizes[("target.1",)] == 2 * STATE_BLOCK
@@ -189,9 +191,9 @@ def test_bf16_draft_doubles_the_fp8_target_block() -> None:
 
 def test_fp8_draft_keeps_the_state_block() -> None:
     kv_cache_config, scheduler_block, hash_block = _plan(torch.uint8)
-    assert {
-        group.kv_cache_spec.block_size for group in kv_cache_config.kv_cache_groups
-    } == {STATE_BLOCK}
+    assert {group.block_size for group in kv_cache_config.kv_cache_groups} == {
+        STATE_BLOCK
+    }
     assert (scheduler_block, hash_block) == (STATE_BLOCK, STATE_BLOCK)
 
 

@@ -5,7 +5,7 @@
 import copy
 import gc
 from bisect import bisect_right
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
 from itertools import pairwise
@@ -833,17 +833,24 @@ def rebind_committed_views(runner: "GPUModelRunner") -> None:
             + getattr(runner.speculator, "attn_groups", [])
             for group in groups
         ]
-        bind_kv_caches(
-            committed,
-            forward_context,
+        # Host-resident layers do not move: they stay bound as at allocation,
+        # and their views resolve the layers sharing their KV.
+        host_resident_layers: set[str] = set()
+        for tensor in runner.kv_cache_config.kv_cache_tensors:
+            if tensor.host_resident:
+                host_resident_layers.update(tensor.layers)
+        layers_to_rebind = {
+            name: layer
+            for name, layer in forward_context.items()
+            if name not in host_resident_layers
+        }
+        runner.kv_caches_by_layer = bind_kv_caches(
+            runner.kv_caches_by_layer | committed,
+            layers_to_rebind,
             runner.kv_cache_config,
             runner.vllm_config,
             attn_groups,
         )
-        runner.kv_caches_by_layer = {
-            name: committed.get(name, view)
-            for name, view in runner.kv_caches_by_layer.items()
-        }
         runner.kv_caches = [
             cache
             for cache in runner.kv_caches_by_layer.values()
@@ -1698,8 +1705,8 @@ def forget_block_ids_from(runner: "GPUModelRunner", num_blocks: int) -> None:
 
     - the per-request block tables and the forward block tables, and the
       slot mappings (`BlockTables.forget_block_ids_from`);
-    - each attention group's kernel block table and kernel slot mapping, the
-      draft model's groups included (`AttentionGroup.forget_block_ids_from`);
+    - each attention group's kernel block table, the draft model's groups
+      included (`AttentionGroup.forget_block_ids_from`);
     - a speculator's own slot buffers, where it has any;
     - the context-parallel local block tables, where present.
     """
@@ -1907,7 +1914,7 @@ def kv_cache_lent_for_weight_update(
     *,
     reclaimable: bool,
     fail_if_short: bool,
-) -> Iterator[None]:
+) -> Generator[None]:
     """Make room for a layerwise weight update of model within the context.
 
     Only an extensible KV cache (kv_cache, None for a standard one) leaves

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import sys
+from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
@@ -14,7 +15,9 @@ import vllm._cpu_ops as cpu_ops
 import vllm._custom_ops as ops
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm import envs
+from vllm.config import get_current_vllm_config_or_none
 from vllm.config.kernel import MoEBackend
+from vllm.config.quantization import user_activation_override
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
@@ -48,12 +51,27 @@ from vllm.model_executor.layers.quantization.utils.marlin_utils import (
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
+    check_activation_quant_fallback,
+    kInt8Dynamic32Sym,
+    kInt8DynamicTokenSym,
     pack_quantized_values_into_int32,
 )
 from vllm.platforms import current_platform
 from vllm.scalar_type import scalar_types
 
 logger = init_logger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class WNA16WeightFormat:
+    """Symmetric group-quantized weights in the canonical N-first layout, for
+    checkpoint formats without a quantization config of their own here: each
+    value as `uint{num_bits}` offset by `2**(num_bits - 1)`, packed into int32
+    along K, with `[E, N, K // group_size]` scales, and no zero points or
+    activation reordering."""
+
+    num_bits: int
+    group_size: int
 
 
 class WNA16MoEBackend(Enum):
@@ -67,6 +85,10 @@ class WNA16MoEBackend(Enum):
     XPU = "XPU"
     EMULATION = "EMULATION"
     RDNA3 = "RDNA3"
+    # Int8 activations per 32 values (kInt8Dynamic32Sym) for up to 64 tokens.
+    RDNA3_INT4_INT8 = "RDNA3_INT4_INT8"
+    # No compute backend: requantization sources only dequantize weights.
+    NONE = "NONE"
 
 
 # Backends whose processed weights stay expert-major: every tensor the kernels
@@ -135,6 +157,12 @@ def backend_to_kernel_cls(
         )
 
         return [Rdna3WNA16Experts]
+    elif backend == WNA16MoEBackend.RDNA3_INT4_INT8:
+        from vllm.model_executor.layers.fused_moe.experts.rdna3_int4_int8_moe import (
+            Rdna3Int4Int8Experts,
+        )
+
+        return [Rdna3Int4Int8Experts]
     else:
         raise ValueError(f"Unknown WNA16 MoE backend: {backend.value}")
 
@@ -147,7 +175,10 @@ def _get_priority_backends() -> list[WNA16MoEBackend]:
         return [WNA16MoEBackend.XPU]
 
     backends = [
-        # Native HIP kernel, gated on gfx1100 by _supports_current_device().
+        # Native HIP kernels, gated on gfx11 / gfx1100 by
+        # _supports_current_device(). RDNA3_INT4_INT8 is only tried for a
+        # kInt8Dynamic32Sym activation request (see _filter_by_activation).
+        WNA16MoEBackend.RDNA3_INT4_INT8,
         WNA16MoEBackend.RDNA3,
         WNA16MoEBackend.FLASHINFER_TRTLLM,
         WNA16MoEBackend.MARLIN,
@@ -165,7 +196,7 @@ _ZEN_CPU_NUM_BITS = (4, 8)
 
 
 def _zen_cpu_num_bits(
-    quant_config: QuantizationConfig | QuantizationArgs,
+    quant_config: QuantizationConfig | QuantizationArgs | WNA16WeightFormat,
 ) -> int | None:
     """Weight bit width for the Zen CPU path, or None for a checkpoint format
     it cannot read one from; AWQ and GPTQ call it weight_bits."""
@@ -179,10 +210,20 @@ def _zen_cpu_num_bits(
     return None
 
 
+def _xpu_awq_moe_repack() -> bool:
+    """Whether vllm-xpu-kernels has the AWQ -> GPTQ MoE weight repack that
+    `_process_weights_xpu` calls for AutoAWQ checkpoints."""
+    try:
+        from vllm_xpu_kernels.quantization._quantize_convert import AWQUtils
+    except ImportError:
+        return False
+    return hasattr(AWQUtils, "moe_repack")
+
+
 def _backend_incompatibility_reason(
     backend: WNA16MoEBackend,
     moe_config: FusedMoEConfig,
-    quant_config: QuantizationConfig | QuantizationArgs,
+    quant_config: QuantizationConfig | QuantizationArgs | WNA16WeightFormat,
     may_have_zp: bool,
     may_have_bias: bool,
     allow_tile_padding: bool,
@@ -209,8 +250,11 @@ def _backend_incompatibility_reason(
     if backend == WNA16MoEBackend.XPU:
         if may_have_zp:
             return "zero points are not supported (kernel assumes uint4b8)"
-        if isinstance(quant_config, AutoAWQConfig):
-            return "the AWQ (N-packed) weight layout is not repacked for XPU"
+        if isinstance(quant_config, AutoAWQConfig) and not _xpu_awq_moe_repack():
+            return (
+                "the installed vllm-xpu-kernels cannot repack the AWQ (N-packed) "
+                "weight layout for XPU (no AWQUtils.moe_repack)"
+            )
 
     if backend == WNA16MoEBackend.ZEN_CPU:
         if not envs.VLLM_CPU_INT4_W4A8:
@@ -238,7 +282,8 @@ def _backend_incompatibility_reason(
         if group_size % 4 != 0:
             return f"group size {group_size} is not a multiple of 4"
 
-    if backend == WNA16MoEBackend.TRITON:
+    # RDNA3_INT4_INT8 falls back to the Triton kernels and shares their layout.
+    if backend in (WNA16MoEBackend.TRITON, WNA16MoEBackend.RDNA3_INT4_INT8):
         if may_have_bias:
             return "expert bias is not supported"
         if isinstance(quant_config, AutoAWQConfig):
@@ -258,7 +303,10 @@ def _backend_incompatibility_reason(
         WNA16MoEBackend.MARLIN,
         WNA16MoEBackend.BATCHED_MARLIN,
     ):
-        if isinstance(quant_config, (AutoAWQConfig, AutoGPTQConfig, QuantizationArgs)):
+        if isinstance(
+            quant_config,
+            (AutoAWQConfig, AutoGPTQConfig, QuantizationArgs, WNA16WeightFormat),
+        ):
             # QuantizationArgs leaves group_size unset for per-channel
             # strategies; -1 is the in-tree encoding for that.
             group_size = (
@@ -291,6 +339,7 @@ def map_wna16_backend(runner_backend: MoEBackend) -> WNA16MoEBackend:
         "flashinfer_trtllm": WNA16MoEBackend.FLASHINFER_TRTLLM,
         "emulation": WNA16MoEBackend.EMULATION,
         "rdna3": WNA16MoEBackend.RDNA3,
+        "rdna3_int4_int8": WNA16MoEBackend.RDNA3_INT4_INT8,
     }
     if backend := mapping.get(runner_backend):
         return backend
@@ -300,10 +349,70 @@ def map_wna16_backend(runner_backend: MoEBackend) -> WNA16MoEBackend:
     )
 
 
+def _backend_activation_key(
+    backend: WNA16MoEBackend,
+    requested_activation_key: QuantKey | None = None,
+) -> QuantKey | None:
+    """The activation quantization `backend` runs, None for fp16/bf16. The XPU
+    backend runs dynamic per-token int8 activations (its W4A8 experts) when
+    the deployment requests them, and fp16/bf16 otherwise."""
+    if backend == WNA16MoEBackend.RDNA3_INT4_INT8:
+        return kInt8Dynamic32Sym
+    if (
+        backend == WNA16MoEBackend.XPU
+        and requested_activation_key == kInt8DynamicTokenSym
+    ):
+        return kInt8DynamicTokenSym
+    return None
+
+
+def _requested_activation_key() -> QuantKey | None:
+    """The MoE activation quantization the deployment requests. WNA16
+    checkpoints are weight-only, so this is the user's
+    `--quantization-config.moe.activation`, or None (fp16/bf16)."""
+    return user_activation_override("moe", get_current_vllm_config_or_none())[0]
+
+
+def _filter_by_activation(
+    backends: list[WNA16MoEBackend],
+    requested_activation_key: QuantKey | None,
+) -> list[WNA16MoEBackend]:
+    """Backends running the requested activation quantization, followed by the
+    fp16/bf16 ones as a fallback, which `_activation_fallback_reason` warns
+    about or forbids. A backend with its own activation key only serves a
+    request for that key."""
+    matching = [
+        b
+        for b in backends
+        if requested_activation_key is not None
+        and _backend_activation_key(b, requested_activation_key)
+        == requested_activation_key
+    ]
+    bf16 = [
+        b
+        for b in backends
+        if _backend_activation_key(b, requested_activation_key) is None
+    ]
+    return matching + bf16
+
+
+def _activation_fallback_reason(
+    backend: WNA16MoEBackend, requested_activation_key: QuantKey | None
+) -> str | None:
+    """Why VLLM_STRICT_QUANT_SCHEME forbids running the request on `backend`,
+    or None; warns once for an allowed fp16/bf16 fallback."""
+    return check_activation_quant_fallback(
+        f"WNA16 MoE backend '{backend.value}'",
+        requested_activation_key,
+        _backend_activation_key(backend, requested_activation_key),
+    )
+
+
 class WNA16MoEKernelOracle(MoEKernelOracle[WNA16MoEBackend]):
     """WNA16 MoE backend selection for one deployment configuration."""
 
     name = "WNA16"
+    placeholder_backend = WNA16MoEBackend.NONE
 
     def backend_to_kernel_cls(
         self, backend: WNA16MoEBackend
@@ -314,7 +423,7 @@ class WNA16MoEKernelOracle(MoEKernelOracle[WNA16MoEBackend]):
 def select_wna16_moe_backend(
     config: FusedMoEConfig,
     weight_key: QuantKey,
-    quant_config: QuantizationConfig | QuantizationArgs,
+    quant_config: QuantizationConfig | QuantizationArgs | WNA16WeightFormat,
     may_have_zp: bool,
     may_have_bias: bool,
     allow_tile_padding: bool = False,
@@ -335,20 +444,22 @@ def select_wna16_moe_backend(
         A tuple of (`WNA16MoEBackend`, experts class or `None`).
 
     """
-    # WNA16 MoE runs BF16 activations unless the user asks for quantized ones
-    # (`quantization_config.moe.activation`), which only a W4A8 kernel takes.
-    from vllm.config import get_current_vllm_config_or_none
-    from vllm.config.quantization import user_activation_override
+    # TODO: migrate to oracle base method.
+    source = WNA16MoEKernelOracle.maybe_skip_for_requantization_source()
+    if source is not None:
+        return source
 
-    activation_key = user_activation_override("moe", get_current_vllm_config_or_none())[
-        0
-    ]
-    oracle = WNA16MoEKernelOracle(config, weight_key, activation_key)
+    # Most backends run fp16/bf16 activations; each is probed with its own key.
+    requested_activation_key = _requested_activation_key()
+    oracle = WNA16MoEKernelOracle(config, weight_key, requested_activation_key)
 
     # Handle explicit moe_backend from user.
     runner_backend = config.moe_backend
     if runner_backend != "auto":
         requested_backend = map_wna16_backend(runner_backend)
+        activation_key = _backend_activation_key(
+            requested_backend, requested_activation_key
+        )
         reason = _backend_incompatibility_reason(
             requested_backend,
             config,
@@ -357,12 +468,27 @@ def select_wna16_moe_backend(
             may_have_bias,
             allow_tile_padding,
         )
+        if (
+            reason is None
+            and activation_key is not None
+            and requested_activation_key not in (None, activation_key)
+        ):
+            reason = (
+                f"it runs activation={activation_key}, not the requested "
+                f"activation={requested_activation_key}"
+            )
+        if reason is None:
+            reason = _activation_fallback_reason(
+                requested_backend, requested_activation_key
+            )
         if reason is not None:
             raise ValueError(oracle.make_log_unsupported(requested_backend, reason))
-        return oracle.return_or_raise(requested_backend)
+        return oracle.return_or_raise(requested_backend, activation_key=activation_key)
 
     # Select kernels in order of backend.
-    AVAILABLE_BACKENDS = _get_priority_backends()
+    AVAILABLE_BACKENDS = _filter_by_activation(
+        _get_priority_backends(), requested_activation_key
+    )
 
     for backend in AVAILABLE_BACKENDS:
         reason = _backend_incompatibility_reason(
@@ -376,14 +502,22 @@ def select_wna16_moe_backend(
         if reason is not None:
             logger.debug_once(oracle.make_log_unsupported(backend, reason))
             continue
-        kernel_cls, _ = oracle.try_backend(backend)
-        if kernel_cls is not None:
-            logger.info_once(oracle.make_log_backend(backend))
-            return backend, kernel_cls
+        kernel_cls, _ = oracle.try_backend(
+            backend,
+            activation_key=_backend_activation_key(backend, requested_activation_key),
+        )
+        if kernel_cls is None:
+            continue
+        reason = _activation_fallback_reason(backend, requested_activation_key)
+        if reason is not None:
+            logger.debug_once(oracle.make_log_unsupported(backend, reason))
+            continue
+        logger.debug_once(oracle.make_log_backend(backend))
+        return backend, kernel_cls
 
     raise NotImplementedError(
-        "No WNA16 MoE backend supports the deployment configuration"
-        + (f" (activation={activation_key})." if activation_key is not None else ".")
+        "No WNA16 MoE backend supports the deployment configuration "
+        f"(weight_key={weight_key}, activation_key={requested_activation_key})."
     )
 
 
@@ -443,6 +577,9 @@ def make_wna16_moe_kernel(
     from vllm.model_executor.layers.fused_moe.experts.int4_emulation_moe import (
         Int4EmulationTritonExperts,
     )
+    from vllm.model_executor.layers.fused_moe.experts.rdna3_int4_int8_moe import (
+        Rdna3Int4Int8Experts,
+    )
     from vllm.model_executor.layers.fused_moe.experts.rdna3_moe import (
         Rdna3WNA16Experts,
     )
@@ -469,6 +606,7 @@ def make_wna16_moe_kernel(
         ZentorchExpertsWNA16,
         Int4EmulationTritonExperts,
         Rdna3WNA16Experts,
+        Rdna3Int4Int8Experts,
     )
     if backend == WNA16MoEBackend.HUMMING:
         allowed_experts += tuple(backend_to_kernel_cls(WNA16MoEBackend.HUMMING))
@@ -875,7 +1013,7 @@ def _process_weights_rdna3(
 
 
 def _process_weights_cpu(
-    quant_config: QuantizationConfig | QuantizationArgs | None,
+    quant_config: QuantizationConfig | QuantizationArgs | WNA16WeightFormat | None,
     w13: torch.Tensor,
     w2: torch.Tensor,
     w13_scale: torch.Tensor,
@@ -1042,7 +1180,7 @@ def _process_weights_zen_cpu(
 
 def _process_weights_xpu(
     layer: torch.nn.Module,
-    quant_config: QuantizationConfig,
+    quant_config: QuantizationConfig | QuantizationArgs | WNA16WeightFormat,
     w13_qweight: torch.Tensor,
     w2_qweight: torch.Tensor,
     w13_scales: torch.Tensor,
@@ -1067,13 +1205,20 @@ def _process_weights_xpu(
     with the lower nibble = lower input-K index.  xpu_fused_moe(is_int4=True)
     expects this convention; big-endian hosts are unsupported.
     """
-    del layer, quant_config  # unused — kept for parity with the marlin helper
+    del layer  # unused — kept for parity with the marlin helper
 
     if sys.byteorder != "little":
         raise NotImplementedError(
             "_process_weights_xpu requires a little-endian host: the "
             "int32 → uint8 nibble repack relies on LE byte ordering."
         )
+    from vllm.model_executor.layers.quantization.auto_awq import AutoAWQConfig
+
+    if isinstance(quant_config, AutoAWQConfig):
+        from vllm_xpu_kernels.quantization._quantize_convert import AWQUtils
+
+        w13_qweight = AWQUtils.moe_repack(w13_qweight)
+        w2_qweight = AWQUtils.moe_repack(w2_qweight)
 
     w13_xpu = w13_qweight.contiguous().view(torch.uint8)
     w2_xpu = w2_qweight.contiguous().view(torch.uint8)
@@ -1155,6 +1300,31 @@ def _convert_moe_wna16_humming_tensors(
             .contiguous()
         )
     return output
+
+
+class _WNA16FormatHummingWeightSchema:
+    """`WNA16WeightFormat`'s packed weights and scales are Humming's layout."""
+
+    def __init__(self, weight_format: WNA16WeightFormat) -> None:
+        self.weight_format = weight_format
+
+    def convert_humming(
+        self,
+        tensors: dict[str, torch.Tensor],
+        shape_n_stacks: list[int],
+        shape_k_stacks: list[int],
+        param_dtype: torch.dtype,
+        num_experts: int | None = None,
+    ) -> tuple[Any, dict[str, torch.Tensor]]:
+        del shape_n_stacks, shape_k_stacks, num_experts
+        from vllm.utils.humming import HummingWeightSchema, dtypes
+
+        schema = HummingWeightSchema(
+            b_dtype=dtypes.DataType.from_str(f"uint{self.weight_format.num_bits}"),
+            weight_scale_group_size=self.weight_format.group_size,
+        )
+        weight_scale = tensors["weight_scale"].to(param_dtype)
+        return schema, {"weight": tensors["weight"], "weight_scale": weight_scale}
 
 
 class _MoeWNA16HummingWeightSchema:
@@ -1425,7 +1595,7 @@ def _process_weights_emulation_awq(
 def convert_to_wna16_moe_kernel_format(
     backend: WNA16MoEBackend,
     layer: torch.nn.Module,
-    quant_config: QuantizationConfig | QuantizationArgs | None,
+    quant_config: QuantizationConfig | QuantizationArgs | WNA16WeightFormat | None,
     w13: torch.Tensor,
     w2: torch.Tensor,
     w13_scale: torch.Tensor,
@@ -1489,6 +1659,14 @@ def convert_to_wna16_moe_kernel_format(
                 ),
                 input_schema=HummingInputSchema(),
             )
+        elif isinstance(quant_config, WNA16WeightFormat):
+            # With no input schema, Humming takes it from
+            # VLLM_HUMMING_INPUT_QUANT_CONFIG; the format has no input scheme.
+            convert_to_humming_moe_kernel_format(
+                layer,
+                quant_config={},
+                weight_schema=_WNA16FormatHummingWeightSchema(quant_config),
+            )
         else:
             convert_to_humming_moe_kernel_format(
                 layer, quant_config=_humming_wna16_weight_schema(quant_config)
@@ -1514,7 +1692,7 @@ def convert_to_wna16_moe_kernel_format(
             num_bits = quant_config.quant_type.size_bits
             pack_factor = quant_config.pack_factor
             group_size = quant_config.group_size
-        elif isinstance(quant_config, QuantizationArgs):
+        elif isinstance(quant_config, QuantizationArgs | WNA16WeightFormat):
             num_bits = quant_config.num_bits
             pack_factor = 32 // quant_config.num_bits
             group_size = (
@@ -1522,8 +1700,9 @@ def convert_to_wna16_moe_kernel_format(
             )
         else:
             raise TypeError(
-                "Marlin WNA16 MoE backend requires AutoGPTQConfig, AutoAWQConfig or "
-                f"QuantizationArgs, got {type(quant_config).__name__}."
+                "Marlin WNA16 MoE backend requires AutoGPTQConfig, AutoAWQConfig, "
+                "QuantizationArgs or WNA16WeightFormat, got "
+                f"{type(quant_config).__name__}."
             )
 
         if isinstance(quant_config, AutoAWQConfig):
@@ -1657,7 +1836,7 @@ def convert_to_wna16_moe_kernel_format(
             w13_qzeros,
             w2_qzeros,
         )
-    elif backend == WNA16MoEBackend.TRITON:
+    elif backend in (WNA16MoEBackend.TRITON, WNA16MoEBackend.RDNA3_INT4_INT8):
         # All inputs arrive in canonical N-first format; view as uint8.
         w13_uint8 = w13.contiguous().view(torch.uint8)
         w2_uint8 = w2.contiguous().view(torch.uint8)

@@ -136,7 +136,7 @@ def test_raw_pixels_match_processor_normalised_pixels(dtype: torch.dtype) -> Non
 def test_language_model_only_builds_no_tower() -> None:
     model = _build(language_model_only=True)
     assert isinstance(model.visual, StageMissingLayer)
-    assert model._tower_model_names == []
+    assert model._tower_model_names == ()
     assert not any(isinstance(m, _Tower) for m in model.modules())
 
 

@@ -25,6 +25,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
+    RoutedScaleMode,
 )
 from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
     FusedMoEMethodBase,
@@ -377,7 +378,7 @@ class MoERunner(MoERunnerInterface):
         routed_input_transform: torch.nn.Module | None = None,
         routed_output_transform: torch.nn.Module | None = None,
         routed_scaling_factor: float = 1.0,
-        divide_shared_output_in_fp16: bool = False,
+        routed_scale_mode: RoutedScaleMode = RoutedScaleMode.ROUTER,
     ):
         super().__init__()
         self.moe_config = moe_config
@@ -385,7 +386,7 @@ class MoERunner(MoERunnerInterface):
         self.routed_input_transform = routed_input_transform
         self.routed_output_transform = routed_output_transform
         self.routed_scaling_factor = routed_scaling_factor
-        self.divide_shared_output_in_fp16 = divide_shared_output_in_fp16
+        self.routed_scale_mode = routed_scale_mode
         self.gate = gate
         self.shared_expert_gate = shared_expert_gate
         self.routed_experts = routed_experts
@@ -527,15 +528,21 @@ class MoERunner(MoERunnerInterface):
     def apply_routed_output_transform(
         self,
         fused_output: torch.Tensor,
+        residual: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Apply transform to routed expert output (e.g., latent to full dim).
 
         Used by latent MoE models (e.g., NemotronH) where routed experts
         operate in a compressed latent space and need projection back to
         the full hidden dimension before combining with shared expert output.
+        `residual` is passed only to transforms that set `accumulates_residual`.
         """
         if self.routed_output_transform is not None:
-            r = self.routed_output_transform(fused_output)
+            r = (
+                self.routed_output_transform(fused_output)
+                if residual is None
+                else self.routed_output_transform(fused_output, residual=residual)
+            )
             fused_output = r[0] if isinstance(r, tuple) else r
         return fused_output
 
@@ -546,14 +553,14 @@ class MoERunner(MoERunnerInterface):
     ) -> tuple[torch.Tensor | None, torch.Tensor]:
         """Apply routed_scaling_factor to the output.
 
-        Scale the fused expert output by routed_scaling_factor. If
-        divide_shared_output_in_fp16 is set, FP16 outputs with shared experts
+        Scale the fused expert output by routed_scaling_factor. With
+        RoutedScaleMode.OUTPUT_FP16_GUARD, FP16 outputs with shared experts
         avoid overflow by dividing shared_output by the scale instead; the
         model's decoder layer must compensate with matching divisions.
         """
         if self.routed_scaling_factor != 1.0:
             if (
-                self.divide_shared_output_in_fp16
+                self.routed_scale_mode is RoutedScaleMode.OUTPUT_FP16_GUARD
                 and shared_output is not None
                 and fused_output.dtype == torch.float16
             ):
@@ -1004,13 +1011,20 @@ class MoERunner(MoERunnerInterface):
             shared_output, fused_output
         )
 
-        # Apply output transform (e.g. latent -> full dim)
-        fused_output = self.apply_routed_output_transform(fused_output)
-
-        if shared_output is not None:
-            result = shared_output + fused_output
+        # Apply output transform (e.g. latent -> full dim). A transform that
+        # sets `accumulates_residual` adds the shared output itself, e.g. in
+        # its GEMM epilogue.
+        if shared_output is not None and getattr(
+            self.routed_output_transform, "accumulates_residual", False
+        ):
+            result = self.apply_routed_output_transform(
+                fused_output, residual=shared_output
+            )
         else:
-            result = fused_output
+            fused_output = self.apply_routed_output_transform(fused_output)
+            result = (
+                fused_output if shared_output is None else shared_output + fused_output
+            )
 
         result = self._maybe_reduce_final_output(
             result,

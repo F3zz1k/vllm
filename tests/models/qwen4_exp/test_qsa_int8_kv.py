@@ -32,7 +32,7 @@ from vllm.v1.attention.backends.triton_attn import (
     TritonAttentionBackend,
     TritonAttentionImpl,
 )
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVQuantMode, get_kv_quant_mode
+from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode, get_kv_quant_mode
 
 HD = 256
 PTH = "int8_per_token_head"
@@ -41,7 +41,7 @@ HALVES = {"tight": HD + 4, "pad16": (HD + 4 + 15) // 16 * 16}
 
 
 def _spec(dtype: torch.dtype, mode: str, nkv: int, block: int = 1):
-    return FullAttentionSpec(
+    return AttentionSpec(
         block_size=block,
         num_kv_heads=nkv,
         head_size=HD,
