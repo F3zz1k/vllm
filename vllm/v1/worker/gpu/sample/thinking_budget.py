@@ -95,8 +95,8 @@ class ThinkingBudgetState:
                 "Thinking EOS guard (B70_THINKING_EOS_GUARD=1) active: EOS ids "
                 "%s masked while the initial reasoning segment is open; "
                 "closed by %s or tool opener %d",
-                eos_ids,
-                natural_end_ids,
+                tuple(eos_ids),
+                tuple(natural_end_ids),
                 self.guard_tool_start_id,
             )
         if not self.enabled:
