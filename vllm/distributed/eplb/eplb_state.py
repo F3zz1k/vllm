@@ -1313,10 +1313,12 @@ class EplbState:
                     ].copy_(eplb_model_state.expert_load_pass)
                     eplb_model_state.expert_load_pass.zero_()
 
-            if should_record and self.parallel_config.eplb_config.weights_tokens:
-                self._window_token_weights[self.expert_load_window_step] = (
-                    self._step_token_weight
-                )
+            if should_record:
+                if self.parallel_config.eplb_config.weights_tokens:
+                    # Read only for a weighted load (`_logical_load_windows`).
+                    self._window_token_weights[self.expert_load_window_step] = (
+                        self._step_token_weight
+                    )
                 self.window_fill = min(
                     self.window_fill + 1, self.expert_load_window_size
                 )
