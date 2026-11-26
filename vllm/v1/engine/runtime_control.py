@@ -992,7 +992,7 @@ def kv_demand(engine: Any) -> dict[str, Any]:
     scheduler = engine.scheduler
     manager = scheduler.kv_cache_manager
     pool = manager.block_pool
-    usable = max(1, pool.num_gpu_blocks - 1 - pool.num_fenced_blocks)
+    usable = max(1, pool.num_gpu_blocks - 1 - pool.num_withheld_blocks)
     running, waiting = scheduler.get_request_counts()
     waiting -= len(getattr(scheduler, "deferred_waiting", ()))
     queries = int(getattr(manager, "prefix_cache_queries_total", 0))

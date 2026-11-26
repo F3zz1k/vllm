@@ -3532,17 +3532,19 @@ class Scheduler(SchedulerInterface):
     def min_kv_cache_blocks(self) -> int:
         return self.kv_cache_manager.min_num_blocks(self.vllm_config)
 
-    def begin_kv_cache_shrink(self, num_blocks: int) -> None:
+    def begin_kv_cache_shrink(self, num_blocks: int, soft: bool = False) -> None:
         """Stop handing out the blocks from num_blocks on. Requests holding
-        some keep them until they finish (or are preempted); admission sees
-        the smaller pool at once."""
+        some keep them until they finish (or are preempted). Hard: admission
+        sees the smaller pool at once. Soft: the free fenced blocks are
+        handed out only when no other block is free, so the drain takes no
+        capacity from the running requests (`BlockPool.begin_shrink`)."""
         floor = self.min_kv_cache_blocks()
         if num_blocks < floor:
             raise ValueError(
                 f"Cannot shrink the KV cache to {num_blocks} blocks: one request "
                 f"of max_model_len={self.max_model_len} tokens needs {floor}."
             )
-        self.kv_cache_manager.begin_shrink(num_blocks)
+        self.kv_cache_manager.begin_shrink(num_blocks, soft=soft)
 
     def kv_cache_shrink_progress(self) -> tuple[int, int]:
         """(fenced blocks, fenced blocks still held by requests)."""
@@ -3557,6 +3559,9 @@ class Scheduler(SchedulerInterface):
         retire_from = pool.retire_from
         if retire_from is None:
             return 0
+        # The blocks the preempted requests free must retire, not go to the
+        # next request.
+        pool.harden_shrink()
         holders = [
             request
             for request in self.running
@@ -3626,7 +3631,7 @@ class Scheduler(SchedulerInterface):
             num_kv_fetch_reqs_by_stage=self._kv_fetch_counts.copy(),
             kv_cache_usage=self.kv_cache_manager.usage,
             num_gpu_blocks=self.kv_cache_manager.block_pool.num_gpu_blocks,
-            num_fenced_gpu_blocks=self.kv_cache_manager.block_pool.num_fenced_blocks,
+            num_fenced_gpu_blocks=self.kv_cache_manager.block_pool.num_withheld_blocks,
             num_cached_free_gpu_blocks=self._cached_free_blocks(),
             encoder_tower_stats=self._encoder_tower_stats(),
             expert_tier_stats=self.expert_tier_stats or {},

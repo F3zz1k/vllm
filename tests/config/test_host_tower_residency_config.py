@@ -37,7 +37,7 @@ def test_dynamic_options_and_their_defaults():
         options.card_layout,
         options.card_reserve_mib,
         options.shrink_deadline_s,
-    ) == ("dynamic", 2, 600.0, 1800.0, "host", "replicated", 128, 60.0)
+    ) == ("dynamic", 2, 600.0, 1800.0, "host", "replicated", 128, 600.0)
 
 
 def test_the_full_dynamic_format():

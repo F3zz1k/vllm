@@ -354,3 +354,174 @@ def test_scheduler_abort_restores_admission():
     (new_req,) = scheduler.schedule().scheduled_new_reqs
     assert len(new_req.block_ids[0]) == 5
     assert scheduler.kv_cache_manager.block_pool.num_gpu_blocks == 13
+
+
+# ----------------------------------------------------------------------
+# Soft fence: the drain takes no capacity while it waits for the holders
+# ----------------------------------------------------------------------
+
+
+def test_a_soft_fence_with_no_holder_hardens_at_once():
+    pool = _pool(10)
+    pool.get_new_blocks(3)  # ids 1..3
+    pool.begin_shrink(6, soft=True)
+    # Nothing held 6..9: nothing to wait for, the shrink is hard and drained.
+    assert not pool.shrink_is_soft
+    assert pool.shrink_drained()
+    assert pool.get_num_free_blocks() == 2
+    assert pool.num_withheld_blocks == 4
+    pool.finish_shrink()
+    assert pool.num_gpu_blocks == 6
+
+
+def test_a_soft_fence_hands_the_free_tail_out_last_and_hardens_when_drained():
+    pool = _pool(10)
+    blocks = pool.get_new_blocks(7)  # ids 1..7
+    pool.free_blocks([blocks[0], blocks[1]])  # ids 1, 2 free again
+    pool.begin_shrink(6, soft=True)
+
+    # 6, 7 held; 8, 9 free and fenced, still counted free: no capacity lost.
+    assert pool.shrink_is_soft
+    assert pool.num_fenced_blocks == 4
+    assert pool.num_withheld_blocks == 0
+    assert pool.num_retiring_blocks == 2
+    assert pool.get_num_free_blocks() == 4
+    assert pool.get_usage() == pytest.approx(5 / 9)
+    assert pool.fenced_block_holders() == {6, 7}
+
+    # Head blocks first; a fenced one only when no other block is free.
+    assert sorted(b.block_id for b in pool.get_new_blocks(2)) == [1, 2]
+    (late,) = pool.get_new_blocks(1)
+    assert late.block_id >= 6
+    assert pool.num_retiring_blocks == 3
+    assert pool.fenced_block_holders() == {6, 7, late.block_id}
+
+    # A fenced block freed again waits with the other free fenced ones.
+    pool.free_blocks([late])
+    assert pool.num_retiring_blocks == 2
+    assert pool.get_num_free_blocks() == 2
+    assert pool.shrink_is_soft
+
+    # The last holder leaves: the free fenced blocks retire together.
+    pool.free_blocks([blocks[5], blocks[6]])  # ids 6, 7
+    assert not pool.shrink_is_soft
+    assert pool.shrink_drained()
+    assert pool.get_num_free_blocks() == 0
+    pool.finish_shrink()
+    assert pool.num_gpu_blocks == 6
+
+
+def test_a_soft_fence_drops_tail_cache_entries_like_a_hard_one():
+    pool = _pool(10)
+    blocks = pool.get_new_blocks(8)  # ids 1..8
+    pool.free_blocks([blocks[6]])  # id 7 free
+    _cache(pool, 7, b"f")
+    _cache(pool, 8, b"u")
+    pool.begin_shrink(6, soft=True)
+    assert pool.get_cached_block(BlockHash(b"f" * 32), [0]) is None
+    assert pool.get_cached_block(BlockHash(b"u" * 32), [0]) is None
+    assert max(_ids_in_map(pool), default=0) < 6
+
+
+def test_a_soft_abort_restores_the_pool_exactly():
+    pool = _pool(10)
+    blocks = pool.get_new_blocks(7)  # ids 1..7
+    pool.free_blocks([blocks[0]])
+    free_before = pool.get_num_free_blocks()
+    usage_before = pool.get_usage()
+    pool.begin_shrink(5, soft=True)
+    pool.free_blocks([blocks[5]])  # id 6 joins the free fenced ones
+    assert pool.get_num_free_blocks() == free_before + 1
+
+    pool.abort_shrink()
+
+    assert pool.retire_from is None and not pool.shrink_is_soft
+    assert pool.get_num_free_blocks() == free_before + 1
+    assert pool.get_usage() == pytest.approx(usage_before - 1 / 9)
+    assert sorted(b.block_id for b in pool.get_new_blocks(4)) == [1, 6, 8, 9]
+
+
+def test_hardening_a_soft_fence_takes_the_free_tail_out():
+    pool = _pool(10)
+    pool.get_new_blocks(7)  # ids 1..7
+    pool.begin_shrink(6, soft=True)
+    assert pool.get_num_free_blocks() == 2  # 8, 9
+    pool.harden_shrink()
+    assert not pool.shrink_is_soft
+    assert pool.get_num_free_blocks() == 0
+    assert pool.num_withheld_blocks == 4
+    assert pool.num_retiring_blocks == 2
+    with pytest.raises(ValueError):
+        pool.get_new_blocks(1)
+
+
+def _tail_held_by_a_long_request(soft: bool):
+    """A long request holds tail blocks while a promotion asks the KV cache
+    for them, and new requests arrive that the whole pool fits but the pool
+    without the fenced blocks does not (as with a tower promotion under long
+    requests: about 16 % of the pool fenced, part of it held)."""
+    scheduler = create_scheduler(
+        max_num_batched_tokens=400,
+        block_size=BLOCK_SIZE,
+        num_blocks=20,
+        max_model_len=96,
+    )
+    first, long_request = create_requests(
+        num_requests=2, num_tokens=80, block_size=BLOCK_SIZE
+    )
+    scheduler.add_request(first)
+    scheduler.add_request(long_request)
+    out = scheduler.schedule()
+    blocks = {r.req_id: r.block_ids[0] for r in out.scheduled_new_reqs}
+    assert blocks[long_request.request_id] == [6, 7, 8, 9, 10]
+    _finish(scheduler, first)  # 1..5 free again
+
+    if soft:
+        scheduler.begin_kv_cache_shrink(8, soft=True)
+    else:
+        scheduler.begin_kv_cache_shrink(8)  # the hard fence, as before
+    assert scheduler.kv_cache_shrink_progress() == (12, 3)
+
+    new = create_requests(
+        num_requests=2, num_tokens=48, block_size=BLOCK_SIZE, req_ids=["a", "b"]
+    )
+    for request in new:
+        scheduler.add_request(request)
+    out = scheduler.schedule()
+    return scheduler, long_request, new, out
+
+
+def test_a_hard_fence_takes_its_free_blocks_from_admission():
+    scheduler, _, _, out = _tail_held_by_a_long_request(soft=False)
+    # Five head blocks free, six asked: one request waits for the drain.
+    assert len(out.scheduled_new_reqs) == 1
+
+
+def test_a_soft_drain_admits_on_the_whole_pool_and_still_finishes():
+    scheduler, long_request, new, out = _tail_held_by_a_long_request(soft=True)
+    blocks = {r.req_id: r.block_ids[0] for r in out.scheduled_new_reqs}
+    # Both fit the whole pool; head blocks go first.
+    assert set(blocks) == {"a", "b"}
+    assert sum(block_id >= 8 for ids in blocks.values() for block_id in ids) == 1
+    assert scheduler.kv_cache_shrink_progress()[1] == 4
+    assert all(r.status == RequestStatus.RUNNING for r in new)
+
+    for request in (long_request, *new):
+        _finish(scheduler, request)
+    assert scheduler.kv_cache_shrink_progress() == (12, 0)
+    scheduler.finish_kv_cache_shrink()
+    assert scheduler.kv_cache_manager.block_pool.num_gpu_blocks == 8
+    assert scheduler.cache_config.num_gpu_blocks == 8
+
+
+def test_preempting_the_holders_of_a_soft_fence_hardens_it():
+    scheduler, long_request, new, _ = _tail_held_by_a_long_request(soft=True)
+    pool = scheduler.kv_cache_manager.block_pool
+    assert scheduler.preempt_kv_cache_shrink_holders() == 2
+    assert not pool.shrink_is_soft
+    assert scheduler.kv_cache_shrink_progress() == (12, 0)
+    # What the preempted requests freed retired; nothing fenced is handed out.
+    free = pool.free_block_queue.get_all_free_blocks()
+    assert all(block.block_id < 8 for block in free)
+    scheduler.finish_kv_cache_shrink()
+    assert pool.num_gpu_blocks == 8

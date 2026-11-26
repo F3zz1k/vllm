@@ -226,9 +226,10 @@ class SchedulerInterface(ABC):
         """The fewest blocks the KV cache may be shrunk to."""
         raise NotImplementedError
 
-    def begin_kv_cache_shrink(self, num_blocks: int) -> None:
+    def begin_kv_cache_shrink(self, num_blocks: int, soft: bool = False) -> None:
         """Fence the blocks from num_blocks on: they are handed out no more
-        and retire as the requests holding them free them."""
+        and retire as the requests holding them free them (soft: the free
+        ones are still handed out when no other block is free)."""
         raise NotImplementedError
 
     def kv_cache_shrink_progress(self) -> tuple[int, int]:

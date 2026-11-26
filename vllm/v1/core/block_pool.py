@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import itertools
 import weakref
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any
@@ -176,6 +177,12 @@ class BlockPool:
         # `retire_from` on are handed out no more and retire as they free.
         self.retire_from: int | None = None
         self._retired: set[int] = set()
+        # A soft shrink (`begin_shrink(soft=True)`): the free fenced blocks
+        # wait here, still counted as free, and are handed out only when no
+        # other block is free. The drain then costs no capacity; the shrink
+        # hardens (the waiting blocks retire) once no request holds one.
+        self.shrink_is_soft = False
+        self._steered: dict[int, KVCacheBlock] = {}
 
     def get_cached_block(
         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
@@ -702,7 +709,14 @@ class BlockPool:
         if num_blocks > self.get_num_free_blocks():
             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
 
-        ret: list[KVCacheBlock] = self.free_block_queue.popleft_n(num_blocks)
+        num_queued = min(num_blocks, self.free_block_queue.num_free_blocks)
+        ret: list[KVCacheBlock] = (
+            self.free_block_queue.popleft_n(num_queued) if num_queued else []
+        )
+        if num_queued < num_blocks:
+            # A soft shrink gives its free fenced blocks out only when no
+            # other block is free.
+            ret.extend(self._take_steered(num_blocks - num_queued))
 
         if self._reuse_watchers:
             self._notify_reuse(ret)
@@ -794,7 +808,7 @@ class BlockPool:
                 continue
             # ref_cnt=0 means this block is in the free list (i.e. eviction
             # candidate), so remove it.
-            if block.ref_cnt == 0:
+            if block.ref_cnt == 0 and (self._steered.pop(block.block_id, None) is None):
                 self.free_block_queue.remove(block)
             block.ref_cnt += 1
             if self.metrics_collector:
@@ -950,7 +964,7 @@ class BlockPool:
         self.free_block_queue.append_n(new_blocks)
         self.num_gpu_blocks = num_gpu_blocks
 
-    def begin_shrink(self, num_gpu_blocks: int) -> None:
+    def begin_shrink(self, num_gpu_blocks: int, soft: bool = False) -> None:
         """Fence the blocks with ids from num_gpu_blocks on, so that the pool
         can later be cut down to num_gpu_blocks (`finish_shrink`).
 
@@ -960,6 +974,12 @@ class BlockPool:
         fenced block to a new request). Each fenced block "retires" when it
         leaves; the shrink is drained (`shrink_drained`) once all have.
         `abort_shrink` puts the retired blocks back.
+
+        soft: the free fenced blocks stay counted as free and are handed out
+        when no other block is free, so the drain takes no capacity from the
+        requests while it waits for the holders; once no request holds a
+        fenced block they retire together (`harden_shrink`). A drain under
+        a full pool may then not progress, which a deadline settles.
         """
         if self.retire_from is not None:
             raise RuntimeError("The block pool is already shrinking.")
@@ -969,6 +989,7 @@ class BlockPool:
                 f"{num_gpu_blocks}."
             )
         self.retire_from = num_gpu_blocks
+        self.shrink_is_soft = soft
         for block in self.blocks[num_gpu_blocks:]:
             if block.ref_cnt == 0:
                 # Free, or an evictable prefix-cache entry.
@@ -978,6 +999,26 @@ class BlockPool:
                 # Held by a request: it keeps its contents, but no new request
                 # finds it through the prefix cache.
                 self._maybe_evict_cached_block(block)
+        self._harden_when_drained()
+
+    def harden_shrink(self) -> None:
+        """Take the free fenced blocks of a soft shrink out of the pool: from
+        now on it behaves as a shrink begun hard."""
+        if self.retire_from is None or not self.shrink_is_soft:
+            return
+        self.shrink_is_soft = False
+        self._retired.update(self._steered)
+        self._steered.clear()
+
+    def _harden_when_drained(self) -> None:
+        if self.shrink_is_soft and self.num_retiring_blocks == 0:
+            self.harden_shrink()
+
+    def _take_steered(self, num_blocks: int) -> list[KVCacheBlock]:
+        """Hand out free fenced blocks of a soft shrink (the pool has no
+        other free block): their holders hold the drain up again."""
+        ids = list(itertools.islice(self._steered, num_blocks))
+        return [self._steered.pop(block_id) for block_id in ids]
 
     def _divert_retiring(self, blocks: list[KVCacheBlock]) -> list[KVCacheBlock]:
         """The blocks that go back to the free queue; fenced ones retire."""
@@ -999,14 +1040,23 @@ class BlockPool:
         if self._reuse_watchers:
             # Whoever still reads it must stop: it will not hold data again.
             self._notify_reuse([block])
-        self._retired.add(block.block_id)
+        if self.shrink_is_soft:
+            self._steered[block.block_id] = block
+            self._harden_when_drained()
+        else:
+            self._retired.add(block.block_id)
 
     @property
     def num_retiring_blocks(self) -> int:
         """Fenced blocks still held by requests (0 when not shrinking)."""
         if self.retire_from is None:
             return 0
-        return self.num_gpu_blocks - self.retire_from - len(self._retired)
+        return (
+            self.num_gpu_blocks
+            - self.retire_from
+            - len(self._retired)
+            - len(self._steered)
+        )
 
     @property
     def num_fenced_blocks(self) -> int:
@@ -1014,6 +1064,12 @@ class BlockPool:
         if self.retire_from is None:
             return 0
         return self.num_gpu_blocks - self.retire_from
+
+    @property
+    def num_withheld_blocks(self) -> int:
+        """Blocks a shrink in progress keeps from new requests: every fenced
+        block once it is hard, none while it is soft."""
+        return 0 if self.shrink_is_soft else self.num_fenced_blocks
 
     def shrink_drained(self) -> bool:
         """Whether every fenced block has retired."""
@@ -1027,6 +1083,7 @@ class BlockPool:
             block.block_id
             for block in self.blocks[self.retire_from :]
             if block.block_id not in self._retired
+            and block.block_id not in self._steered
         }
 
     def finish_shrink(self) -> None:
@@ -1039,6 +1096,8 @@ class BlockPool:
             )
         retire_from = self.retire_from
         assert retire_from is not None
+        # A drained soft shrink hardened when its last holder left.
+        assert not self.shrink_is_soft and not self._steered
         assert all(
             block.block_hash is None and block.ref_cnt == 0
             for block in self.blocks[retire_from:]
@@ -1060,8 +1119,11 @@ class BlockPool:
         if self.retire_from is None:
             return
         retired = [self.blocks[block_id] for block_id in sorted(self._retired)]
+        retired.extend(self._steered.values())
         self.retire_from = None
+        self.shrink_is_soft = False
         self._retired.clear()
+        self._steered.clear()
         self.free_block_queue.append_n(retired)
 
     def get_num_free_blocks(self) -> int:
@@ -1071,7 +1133,9 @@ class BlockPool:
             The number of free blocks.
 
         """
-        return self.free_block_queue.num_free_blocks
+        # The free fenced blocks of a soft shrink are free too (handed out
+        # last).
+        return self.free_block_queue.num_free_blocks + len(self._steered)
 
     def num_cached_free_blocks(self) -> int:
         """Blocks with no owner that still hold a cached prefix (counted as

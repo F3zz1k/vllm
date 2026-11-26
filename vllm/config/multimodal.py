@@ -381,9 +381,11 @@ class HostTowerOptions:
     memory while it loads, would fall under this many GiB; it stays in host
     memory and the move is tried again later. `0` (default) does not check."""
 
-    shrink_deadline_s: float = Field(default=60.0, ge=0)
+    shrink_deadline_s: float = Field(default=600.0, ge=0)
     """How long a promotion waits for the KV cache to drain the blocks it
-    gives up before it gives up itself (0 waits without limit)."""
+    gives up before it gives up itself (0 waits without limit). The drain
+    takes no capacity from the requests while it waits (a soft fence), so
+    the wait may outlast the long requests that hold those blocks."""
 
 
 MMEncoderTPMode = Literal["weights", "data"]

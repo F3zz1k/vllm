@@ -280,11 +280,14 @@ class KVCacheManager:
             num_blocks += 1
         return num_blocks
 
-    def begin_shrink(self, num_blocks: int) -> None:
+    def begin_shrink(self, num_blocks: int, soft: bool = False) -> None:
         """Fence the blocks from num_blocks on (`BlockPool.begin_shrink`).
-        Admission sees the smaller pool at once: the watermark follows it."""
-        self.block_pool.begin_shrink(num_blocks)
-        self.watermark_blocks = int(self.watermark * num_blocks)
+        A hard fence: admission sees the smaller pool at once and the
+        watermark follows it. A soft one: admission keeps the whole pool (and
+        its watermark) until the cut."""
+        self.block_pool.begin_shrink(num_blocks, soft=soft)
+        if not soft:
+            self.watermark_blocks = int(self.watermark * num_blocks)
 
     def finish_shrink(self) -> None:
         """Cut the pool to the fenced size once drained."""
