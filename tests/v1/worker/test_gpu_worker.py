@@ -897,6 +897,7 @@ def test_extensible_extend_keeps_layers_sharing_host_resident_kv_bound(
             commit=lambda num_blocks, defragment, shrink: None,
             committed_views=lambda config, layout, sizes: {"device": new_device},
             anchor_torch_memory_budget=lambda: None,
+            torch_memory_limit=None,
         ),
         kv_cache_config=SimpleNamespace(
             num_blocks=4,
