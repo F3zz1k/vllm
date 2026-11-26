@@ -1060,10 +1060,8 @@ def fa_meta_cache() -> dict | None:
 _XPU_NUM_XE_CORES: dict[int, int] = {}
 
 # B70_GRAPH_KV_SPLITS=1 (opt-in, default off; riceharvest
-# hunt-xpu-graph-kv-splits): pick the decode split-K count from the decode
-# query rows and KV heads while an XPU graph is captured, for decode (one
-# query token) and spec-decode verify rows (the kernels' small-q route).
-# Read once.
+# hunt-xpu-graph-kv-splits): pick the decode split-K count from batch and KV
+# heads while an XPU graph is captured. Read once.
 _B70_GRAPH_KV_SPLITS = os.environ.get("B70_GRAPH_KV_SPLITS", "0").strip().lower() in (
     "1",
     "true",
@@ -1097,25 +1095,6 @@ def _xpu_stream_capturing() -> bool:
     return bool(is_capturing()) if is_capturing is not None else False
 
 
-def _spec_decode_split_route(max_seqlen_q: int) -> bool:
-    """True when vllm-xpu-kernels runs a causal paged batch with this
-    max_seqlen_q (> 1) as one decode query per row (its small-q
-    speculative-decode route) and hands that route's kernel the caller's
-    num_splits_kv (``SPEC_DECODE_NUM_SPLITS``)."""
-    from vllm_xpu_kernels import flash_attn_interface as fai
-
-    if max_seqlen_q > max(1, int(getattr(fai, "_SPEC_DECODE_MAX_QLEN", 1))):
-        return False
-    if not getattr(fai, "SPEC_DECODE_NUM_SPLITS", False):
-        logger.warning_once(
-            "B70_GRAPH_KV_SPLITS=1, but this vllm-xpu-kernels does not pass "
-            "num_splits_kv to its spec-decode route; captured verify rows "
-            "keep the kernel's split count."
-        )
-        return False
-    return True
-
-
 def _graph_decode_num_kv_splits(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1124,7 +1103,6 @@ def _graph_decode_num_kv_splits(
     block_table: torch.Tensor | None,
     seqused_k: torch.Tensor | None,
     window_size: tuple[int, int],
-    spec_route: bool = False,
 ) -> int | None:
     """Split-K count for paged decode while an XPU graph is being captured.
 
@@ -1140,46 +1118,26 @@ def _graph_decode_num_kv_splits(
     and sliding-window layers (whose split count already comes from the
     window, not max_model_len) are not affected.
 
-    Spec-decode verify rows (``spec_route``: a causal batch the kernels send
-    through their small-q route, 1 < max_seqlen_q <= _SPEC_DECODE_MAX_QLEN)
-    run as one decode query per row, q.size(0) rows with padding, so the
-    same rule counts rows instead of sequences: Xe cores / (rows * KV
-    heads). It needs a kernels build whose route takes num_splits_kv
-    (SPEC_DECODE_NUM_SPLITS); without one verify rows keep the kernel's
-    count.
-
     B70: only with B70_GRAPH_KV_SPLITS=1 (read once, default off).
     """
     if (
         not _B70_GRAPH_KV_SPLITS
-        or max_seqlen_q < 1
-        or (max_seqlen_q > 1 and not spec_route)
+        or max_seqlen_q != 1
         or block_table is None
         or seqused_k is None
         or window_size != (-1, -1)
         or not _xpu_stream_capturing()
     ):
         return None
-    verify = max_seqlen_q > 1
-    if verify and not _spec_decode_split_route(max_seqlen_q):
-        return None
-    rows = q.size(0) if verify else cu_seqlens_q.numel() - 1
     num_xe_cores = _xpu_num_xe_cores(q.device)
-    wgs_per_split = rows * k.size(2)
+    wgs_per_split = (cu_seqlens_q.numel() - 1) * k.size(2)
     if num_xe_cores <= 0 or wgs_per_split <= 0 or wgs_per_split > num_xe_cores:
         return None
-    if verify:
-        logger.info_once(
-            "B70_GRAPH_KV_SPLITS=1: captured XPU spec-decode verify rows take "
-            "num_splits_kv = Xe cores (%d) / (query rows * KV heads)",
-            num_xe_cores,
-        )
-    else:
-        logger.info_once(
-            "B70_GRAPH_KV_SPLITS=1: captured XPU decode attention takes "
-            "num_splits_kv = Xe cores (%d) / (batch * KV heads)",
-            num_xe_cores,
-        )
+    logger.info_once(
+        "B70_GRAPH_KV_SPLITS=1: captured XPU decode attention takes num_splits_kv "
+        "= Xe cores (%d) / (batch * KV heads)",
+        num_xe_cores,
+    )
     return min(32, num_xe_cores // wgs_per_split)
 
 
@@ -1303,15 +1261,6 @@ class xpu_ops:
                 block_table,
                 seqused_k,
                 real_window_size,
-                # the kernels' small-q spec-decode route conditions on the
-                # arguments passed below
-                spec_route=(
-                    causal
-                    and not return_softmax_lse
-                    and softcap == 0.0
-                    and alibi_slopes is None
-                    and q_descale is None
-                ),
             )
         return flash_attn_varlen_func(
             out=out,
