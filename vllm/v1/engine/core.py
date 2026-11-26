@@ -999,8 +999,13 @@ class EngineCore:
         `get_kv_cache_resize_state`. If the drain is not over after deadline_s
         (default KV_SHRINK_DEFAULT_DEADLINE_S, 0 for none) the shrink is
         aborted, or, with preempt, the running requests holding fenced blocks
-        are preempted. The target may not go below the floor where one request
-        of max_model_len still fits, and a shrink that would release nothing
+        are preempted. Without preempt the fence is soft: the free fenced
+        blocks are still handed out when no other block is free, so a drain
+        that waits for long requests takes no capacity from the others (and
+        an abort costs nothing but the dropped prefix-cache entries); with
+        preempt it is hard from the start, so the deadline is met. The
+        target may not go below the floor where one request of max_model_len
+        still fits, and a shrink that would release nothing
         (no kv_cache_release_chunk_mib) is refused. One resize at a time: a
         repeat of the shrink in progress returns its record, anything else is
         refused while it runs.
@@ -1143,7 +1148,7 @@ class EngineCore:
                 "no whole release chunk; ask for fewer blocks."
             )
         # Refuses a target below the floor, before anything is fenced.
-        self.scheduler.begin_kv_cache_shrink(target_num_blocks)
+        self.scheduler.begin_kv_cache_shrink(target_num_blocks, soft=not preempt)
         fenced, held = self.scheduler.kv_cache_shrink_progress()
         resize = KVCacheResize(
             direction="shrink",
@@ -1157,11 +1162,12 @@ class EngineCore:
         )
         self._kv_resize = resize
         logger.info(
-            "KV cache shrink from %d to %d blocks: draining (%d blocks fenced, %d "
-            "held by requests; %s bytes per rank to release; deadline %s s, %s).",
+            "KV cache shrink from %d to %d blocks: draining (%d blocks fenced %s, "
+            "%d held by requests; %s bytes per rank to release; deadline %s s, %s).",
             old_num_blocks,
             target_num_blocks,
             fenced,
+            "hard" if preempt else "soft, handed out only when no other is free",
             held,
             f"{releasable:,}",
             deadline_s or "none",

@@ -86,6 +86,7 @@ class ShrinkScheduler:
         self.cache_config = cache_config
         self.batches = list(batches)
         self.fenced_to: int | None = None
+        self.soft: bool | None = None
         self.held = 0
         self.floor = 10
         self.preempted = 0
@@ -109,11 +110,12 @@ class ShrinkScheduler:
     def min_kv_cache_blocks(self) -> int:
         return self.floor
 
-    def begin_kv_cache_shrink(self, num_blocks: int) -> None:
+    def begin_kv_cache_shrink(self, num_blocks: int, soft: bool = False) -> None:
         if num_blocks < self.floor:
             raise ValueError("below the max_model_len floor")
         assert self.fenced_to is None
         self.fenced_to = num_blocks
+        self.soft = soft
         self.events.append(f"fence:{num_blocks}")
 
     def kv_cache_shrink_progress(self) -> tuple[int, int]:
@@ -403,3 +405,30 @@ def test_state_read_when_nothing_happened():
     assert core.get_kv_cache_resize_state() == {"state": "idle", "num_blocks": 100}
     assert core.resize_kv_cache(100)["state"] == "unchanged"
     assert executor.calls == []
+
+
+def test_a_shrink_that_aborts_at_its_deadline_fences_softly():
+    """A shrink that gives up at its deadline (a tower promotion, an
+    operator's resize) must not take capacity from the requests while it
+    waits; one that preempts at its deadline fences hard so it meets it."""
+    core, executor, scheduler = _core()
+    scheduler.held = 3
+    core.resize_kv_cache(60)
+    assert scheduler.soft is True
+    core.abort_kv_cache_resize()
+
+    core, executor, scheduler = _core()
+    scheduler.held = 3
+    core.resize_kv_cache(60, preempt=True)
+    assert scheduler.soft is False
+
+    core, executor, scheduler = _core()
+    scheduler.held = 3
+    core.request_kv_cache_release(10 * MIB)
+    assert scheduler.soft is True
+    core.abort_kv_cache_resize()
+
+    core, executor, scheduler = _core()
+    scheduler.held = 3
+    core.request_kv_cache_release(10 * MIB, urgent=True)
+    assert scheduler.soft is False
