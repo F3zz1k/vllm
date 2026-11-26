@@ -26,6 +26,7 @@ if not (
     )
 
 import vllm.tokenizers
+import vllm.v1.worker.gpu.buffer_utils as bu
 import vllm.v1.worker.gpu.sample.thinking_budget as tb
 from vllm.sampling_params import SamplingParams
 from vllm.v1.worker.gpu.sample.logits_processor import LogitsContext
@@ -87,6 +88,9 @@ def _host_buffers(monkeypatch):
     if DEVICE.type != "cpu":
         return
     monkeypatch.setattr(tb, "UvaBackedTensor", _HostBackedTensor)
+    # The Sampler and RequestState buffers: pageable, explicit copies.
+    monkeypatch.setattr(bu, "is_uva_available", lambda: False)
+    monkeypatch.setattr(bu, "is_pin_memory_available", lambda: False)
     monkeypatch.setattr(
         tb,
         "async_tensor_h2d",
@@ -344,3 +348,61 @@ def test_switch_off_needs_no_model_metadata(monkeypatch):
     state = ThinkingBudgetState(req_states, other, None)
     assert state.enabled and not state.require_think_close
     assert state.add_request(SLOT, SamplingParams()) is False
+
+
+def test_sampler_builds_the_guard_from_model_config(monkeypatch, fake_tokenizer):
+    """The serving path: Sampler hands the model config to the budget state,
+    so with the switch on a greedy request with a thinking budget gets both
+    the EOS mask and the forced end."""
+    from vllm.v1.worker.gpu.sample.sampler import Sampler
+    from vllm.v1.worker.gpu.states import RequestState
+
+    monkeypatch.setenv(GUARD_ENV, "1")
+    tokens = OPEN_PROMPT + REASONING
+    req_states = RequestState(
+        max_num_reqs=4,
+        max_model_len=MAX_LEN,
+        max_num_batched_tokens=16,
+        num_speculative_steps=4,
+        vocab_size=VOCAB_SIZE,
+        device=DEVICE,
+    )
+    req_states.add_request(
+        req_id="req",
+        prompt_len=len(OPEN_PROMPT),
+        all_token_ids=tokens,
+        num_computed_tokens=len(tokens),
+        max_tokens=32,
+    )
+    req_states.apply_staged_writes()
+    sampler = Sampler(
+        vllm_config=SimpleNamespace(
+            reasoning_config=FakeReasoningConfig(),
+            model_config=FAKE_MODEL_CONFIG,
+        ),
+        max_num_reqs=4,
+        vocab_size=VOCAB_SIZE,
+        device=DEVICE,
+        req_states=req_states,
+    )
+    assert sampler.thinking_budget_state.require_think_close
+    sampler.add_request(
+        req_idx=SLOT,
+        sampling_params=SamplingParams(temperature=0.0, thinking_token_budget=2),
+    )
+    sampler.apply_staged_writes()
+
+    idx_mapping = torch.tensor([SLOT], dtype=torch.int32, device=DEVICE)
+    out = sampler.apply_sampling_params(
+        _eos_favoured_logits(1),
+        idx_mapping.clone(),
+        idx_mapping,
+        idx_mapping.cpu().numpy(),
+        torch.tensor([len(tokens) - 1], dtype=torch.int32, device=DEVICE),
+        torch.tensor([REASONING[-1]], dtype=torch.int32, device=DEVICE),
+        torch.tensor([0], dtype=torch.int32, device=DEVICE),
+        np.full(1, len(tokens) - 1, dtype=np.int64),
+    ).cpu()
+
+    assert _eos_masked(out[0])
+    assert out[0, FORCED_A].item() == pytest.approx(1.0e9)

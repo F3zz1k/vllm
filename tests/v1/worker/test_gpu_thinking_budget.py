@@ -30,6 +30,15 @@ END_B = 93
 VOCAB_SIZE = 128
 
 
+@pytest.fixture(autouse=True)
+def _thinking_eos_guard_off(monkeypatch):
+    """These cases test the budget alone. Their reasoning configs carry no
+    Qwen3 parser or model metadata, which the EOS guard refuses at start-up,
+    and several assert logits the guard would mask. The guard, and the budget
+    with the guard on, are tested in test_thinking_eos_guard.py."""
+    monkeypatch.delenv("B70_THINKING_EOS_GUARD", raising=False)
+
+
 class MockReasoningConfig:
     reasoning_start_token_ids = [START]
     reasoning_end_token_ids = [END]
@@ -202,7 +211,9 @@ def test_v2_greedy_sampling_applies_thinking_budget():
     """Greedy-only requests must not bypass thinking-budget processing."""
     req_states = _make_req_states([1, START, 10, 11, 12], prompt_len=1)
     sampler = Sampler(
-        vllm_config=SimpleNamespace(reasoning_config=MockReasoningConfig()),
+        vllm_config=SimpleNamespace(
+            reasoning_config=MockReasoningConfig(), model_config=None
+        ),
         max_num_reqs=4,
         vocab_size=VOCAB_SIZE,
         device=DEVICE,
