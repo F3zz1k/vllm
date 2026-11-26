@@ -158,34 +158,6 @@ def xpu_gdn_kernel_available() -> bool:
     return hasattr(torch.ops._xpu_C, "gdn_attention")
 
 
-# The SYCL GDN kernel processes prefills in 64-token chunks and exports
-# checkpoints only at chunk boundaries.
-SYCL_GDN_CHECKPOINT_ALIGNMENT = 64
-
-
-def xpu_gdn_kernel_exports_checkpoints() -> bool:
-    """Whether the fused SYCL GDN op takes prefill checkpoint arguments."""
-    if not xpu_gdn_kernel_available():
-        return False
-    schema = torch.ops._xpu_C.gdn_attention.default._schema
-    return any(arg.name == "checkpoint_offsets" for arg in schema.arguments)
-
-
-def sycl_gdn_prefill_checkpoint_alignment() -> int | None:
-    """Checkpoint alignment of the SYCL GDN prefill, or None while
-    VLLM_XPU_GDN_PREFILL_CHECKPOINTS is off (the scheduler then splits the
-    final prefill chunk at the boundary)."""
-    if not envs.VLLM_XPU_GDN_PREFILL_CHECKPOINTS:
-        return None
-    if not xpu_gdn_kernel_exports_checkpoints():
-        raise ValueError(
-            "VLLM_XPU_GDN_PREFILL_CHECKPOINTS=1, but this vllm-xpu-kernels "
-            "build's gdn_attention takes no checkpoint_offsets; it needs "
-            "vllm-xpu-kernels #705."
-        )
-    return SYCL_GDN_CHECKPOINT_ALIGNMENT
-
-
 def _aiter_flydsl_unsupported_reasons(
     vllm_config: VllmConfig, head_k_dim: int | None, head_v_dim: int | None
 ) -> list[str]:
@@ -899,8 +871,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # The FlashInfer and Triton/FLA prefills emit mid-prefill states, so a
         # prefix-cache checkpoint needs no split prefill. AITER FlyDSL cannot, so
         # its steps that carry a checkpoint run the Triton/FLA prefill instead.
-        # The SYCL op (behind VLLM_XPU_GDN_PREFILL_CHECKPOINTS) writes them
-        # straight into the cache, without the exporter.
         self._checkpoint_alignment: int | None = None
         if vllm_config.cache_config.enable_prefix_caching:
             if self.gdn_prefill_backend == "flashinfer":
@@ -910,12 +880,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 and current_platform.is_cuda_alike()
             ):
                 self._checkpoint_alignment = FLA_CHUNK_SIZE
-            elif self.gdn_prefill_backend == "sycl":
-                self._checkpoint_alignment = sycl_gdn_prefill_checkpoint_alignment()
-        if (
-            self._checkpoint_alignment is not None
-            and self.gdn_prefill_backend != "sycl"
-        ):
+        if self._checkpoint_alignment is not None:
             self._max_num_batched_tokens = (
                 vllm_config.scheduler_config.max_num_batched_tokens
             )
