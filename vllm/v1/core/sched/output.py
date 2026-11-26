@@ -24,12 +24,14 @@ if TYPE_CHECKING:
     from vllm.pooling_params import PoolingParams
     from vllm.sampling_params import SamplingParams
     from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
+    from vllm.v1.core.sched.mamba_provenance import MambaProvenanceUpdate
     from vllm.v1.request import Request
 else:
     AuxOutputConnectorMetadata = object
     ECConnectorMetadata = object
     KVConnectorMetadata = object
     KVCacheBlockCopy = object
+    MambaProvenanceUpdate = object
     LoRARequest = object
     MultiModalFeatureSpec = object
     PoolingParams = object
@@ -328,6 +330,11 @@ class SchedulerOutput:
     # (non-final prefill chunks, or requests sure to reach max_tokens), so the
     # drafter can skip proposing them.
     skip_drafts: bool = False
+
+    # B70_MAMBA_PROVENANCE only: the block hashes the workers' Mamba state
+    # ledger checks prefix-hit reads against (see
+    # vllm/v1/core/sched/mamba_provenance.py). None when the switch is off.
+    mamba_provenance: "MambaProvenanceUpdate | None" = None
 
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":

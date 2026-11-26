@@ -47,6 +47,7 @@ WORKER_OPS = (
     "kv.set",
     "trace.set",
     "ple.set",
+    "mamba.provenance",
     "fault.arm",
     "fault.clear",
 )

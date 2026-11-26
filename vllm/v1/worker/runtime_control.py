@@ -401,6 +401,12 @@ def _ple_state(worker: Any) -> list[dict[str, Any]]:
     return out
 
 
+def _mamba_state(worker: Any) -> dict[str, Any] | None:
+    from vllm.v1.worker.mamba_provenance import control_state
+
+    return control_state(getattr(worker, "model_runner", None))
+
+
 def _debug_state() -> dict[str, Any]:
     from vllm.v1 import runtime_debug
 
@@ -438,6 +444,7 @@ def state(
             "fired": fault_injection.fired(),
         },
         "debug": _debug_state,
+        "mamba": lambda: _mamba_state(worker),
     }
     out: dict[str, Any] = {"rank": _rank(worker), "ep_rank": _ep_rank(worker)}
     for name, read in parts.items():
@@ -1285,6 +1292,32 @@ def _restore_debug_set(worker: Any, undo: tuple) -> None:
         runtime_debug.disarm(part, "undone")
 
 
+# ---- Mamba state provenance (vllm/v1/worker/mamba_provenance.py)
+
+
+def _check_mamba_provenance(worker: Any, args: dict) -> str | None:
+    from vllm.v1.worker.mamba_provenance import control_check
+
+    return control_check(getattr(worker, "model_runner", None), args)
+
+
+def _apply_mamba_provenance(worker: Any, args: dict) -> tuple[dict, dict, Any]:
+    from vllm.v1.worker.mamba_provenance import control_apply, control_state
+
+    runner = getattr(worker, "model_runner", None)
+    before, after = control_apply(runner, args)
+    changes = {"armed": [before, after]} if before != after else {}
+    return changes, {"mamba": control_state(runner)}, before
+
+
+def _restore_mamba_provenance(worker: Any, was_armed: bool) -> None:
+    from vllm.v1.worker.mamba_provenance import control_apply
+
+    control_apply(
+        getattr(worker, "model_runner", None), {"on": was_armed, "reset": False}
+    )
+
+
 OPS: dict[str, _Op] = {
     "eplb.set": _Op(_check_eplb_set, _apply_eplb_set, _restore_eplb_set),
     "eplb.pause": _Op(lambda w, a: _need_eplb(w), _apply_pause(True), _restore_pause),
@@ -1304,6 +1337,9 @@ OPS: dict[str, _Op] = {
     "fault.arm": _Op(_check_fault_arm, _apply_fault_arm, _restore_faults, True),
     "fault.clear": _Op(lambda w, a: None, _apply_fault_clear, _restore_faults, True),
     "debug.set": _Op(_check_debug_set, _apply_debug_set, _restore_debug_set),
+    "mamba.provenance": _Op(
+        _check_mamba_provenance, _apply_mamba_provenance, _restore_mamba_provenance
+    ),
 }
 
 

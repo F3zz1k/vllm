@@ -1413,6 +1413,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.kv_cache_config.num_blocks,
                 scheduler_output.kv_cache_block_copies,
             )
+        # B70_MAMBA_PROVENANCE: new blocks, zero fills and copies, in order.
+        provenance = getattr(self.model_state, "provenance", None)
+        if provenance is not None and provenance.armed:
+            provenance.on_scheduler_output(
+                scheduler_output, self.req_states.req_id_to_index
+            )
 
     def gather_batch_req_state(
         self, scheduler_output: SchedulerOutput, dummy_run: bool

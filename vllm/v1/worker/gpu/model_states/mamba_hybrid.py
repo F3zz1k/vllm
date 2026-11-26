@@ -30,6 +30,7 @@ from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.gpu.model_states.recoverssm import RecoverSSMState
+from vllm.v1.worker.mamba_provenance import MambaProvenance, build_provenance
 from vllm.v1.worker.mamba_utils import (
     MambaSpecDecodeGPUContext,
     get_mamba_groups,
@@ -103,6 +104,8 @@ class MambaHybridModelState(DefaultModelState):
         self.recoverssm = (
             RecoverSSMState() if self.cache_config.use_kda_recoverssm else None
         )
+        # B70_MAMBA_PROVENANCE: the state ledger; None when the switch is off.
+        self.provenance: MambaProvenance | None = None
         if self.prefix_caching or self._use_replayssm_trackers:
             self._mamba_ctx: MambaSpecDecodeGPUContext | None = None
             self._mamba_state_copy_funcs: MambaStateCopyFuncsByType | None = None
@@ -171,6 +174,16 @@ class MambaHybridModelState(DefaultModelState):
             [block_tables.block_tables[gid].gpu for gid in mamba_group_ids],
             [block_tables.input_block_tables[gid] for gid in mamba_group_ids],
         )
+        if (
+            self.prefix_caching
+            and self.provenance is None
+            and self._mamba_ctx.is_initialized
+        ):
+            self.provenance = build_provenance(
+                kv_cache_config,
+                self._mamba_ctx,
+                self.vllm_config.num_speculative_tokens,
+            )
 
     def preprocess_state(
         self,
@@ -225,6 +238,16 @@ class MambaHybridModelState(DefaultModelState):
             self._mamba_src_off_gpu,
             input_batch.idx_mapping,
         )
+        pv = self.provenance
+        if pv is not None and pv.armed:
+            pv.snap_precopy(
+                input_batch.req_ids[:num_reqs],
+                input_batch.idx_mapping,
+                num_computed_tokens,
+                self._mamba_src_col_gpu,
+                self._mamba_state_idx_gpu,
+                self._mamba_src_off_gpu,
+            )
 
     def prepare_attn(
         self,
@@ -300,6 +323,7 @@ class MambaHybridModelState(DefaultModelState):
             )
             num_decode_draft_tokens_cpu = torch.from_numpy(num_decode_draft_tokens_np)
 
+        all_group_indices = None
         if self.prefix_caching:
             ctx = self._mamba_ctx
             assert ctx is not None
@@ -363,7 +387,53 @@ class MambaHybridModelState(DefaultModelState):
             self.recoverssm.record_step(
                 attn_metadata, attn_groups, for_capture=for_capture
             )
+        pv = self.provenance
+        if pv is not None and pv.armed and not for_capture:
+            self._snap_provenance(
+                pv,
+                input_batch,
+                attn_metadata,
+                kv_cache_config,
+                all_group_indices,
+                num_accepted_tokens,
+                num_decode_draft_tokens_cpu,
+            )
         return attn_metadata
+
+    def _snap_provenance(
+        self,
+        pv: MambaProvenance,
+        input_batch: InputBatch,
+        attn_metadata: dict[str, Any],
+        kv_cache_config: KVCacheConfig,
+        all_group_indices: torch.Tensor | None,
+        num_accepted_tokens: torch.Tensor | None,
+        num_decode_draft_tokens_cpu: torch.Tensor | None,
+    ) -> None:
+        """Hand the ledger what this step's Mamba kernels are given."""
+        if all_group_indices is None:
+            return
+        num_reqs = input_batch.num_reqs
+        is_spec = None
+        if num_decode_draft_tokens_cpu is not None:
+            is_spec = num_decode_draft_tokens_cpu[:num_reqs].numpy() >= 0
+            if not is_spec.any():
+                is_spec = None
+        ctx = self._mamba_ctx
+        assert ctx is not None
+        group_metadata = []
+        for gid in ctx.mamba_group_ids:
+            names = kv_cache_config.kv_cache_groups[gid].layer_names
+            group_metadata.append(attn_metadata.get(names[0]) if names else None)
+        pv.snap_forward(
+            input_batch.req_ids[:num_reqs],
+            input_batch.seq_lens,
+            np.diff(input_batch.query_start_loc_np[: num_reqs + 1]),
+            is_spec,
+            num_accepted_tokens,
+            all_group_indices,
+            group_metadata,
+        )
 
     def postprocess_state(
         self,
@@ -419,6 +489,15 @@ class MambaHybridModelState(DefaultModelState):
                 num_computed_tokens,
                 idx_mapping,
             )
+            pv = self.provenance
+            if pv is not None and pv.armed:
+                pv.snap_postprocess(
+                    num_reqs,
+                    idx_mapping,
+                    self._mamba_ctx.num_accepted_tokens_snapshot,
+                    self._mamba_state_idx_gpu,
+                    num_computed_tokens,
+                )
 
         self._publish_replayssm_trackers(
             idx_mapping,

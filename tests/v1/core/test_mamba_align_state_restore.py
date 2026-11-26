@@ -216,6 +216,8 @@ class ShadowMambaRunner:
         self.hits_this_step = set()
         self.hit_rids: set[str] = set()
         self.precopy_skips: dict[str, int] = {}
+        # A Mamba state provenance ledger fed the runner's tensors (optional).
+        self.pv = None
 
     # -- request state -------------------------------------------------------
 
@@ -268,6 +270,10 @@ class ShadowMambaRunner:
             self.state[torch.tensor(out.new_block_ids_to_zero)] = 0
         for copy in out.kv_cache_block_copies or ():
             self.state[copy.dst_block_id] = self.state[copy.src_block_id]
+        if self.pv is not None:
+            self.pv.on_scheduler_output(
+                out, {rid: r.slot for rid, r in self.reqs.items()}
+            )
 
     # -- one step ------------------------------------------------------------
 
@@ -326,6 +332,18 @@ class ShadowMambaRunner:
         self.ctx.run_fused_precopy(
             num_reqs, self.state_idx, self.src_col, self.src_off, precopy_rows
         )
+        if self.pv is not None:
+            # The kernel's own inputs: a dropped row is dropped here too.
+            self.pv.snap_precopy(
+                req_ids,
+                precopy_rows,
+                self.num_computed,
+                self.src_col,
+                self.state_idx,
+                self.src_off,
+            )
+        pv_spec: list[bool] = []
+        pv_accepted = self.num_accepted[idx_mapping.long()].clone()
 
         sampled: list[list[int]] = []
         written: dict[int, str] = {}
@@ -344,6 +362,7 @@ class ShadowMambaRunner:
             if prefilling and n > 0 and drafts and q - len(drafts) == 1:
                 prefilling = False
             spec_row = self.num_spec > 0 and not prefilling and q <= self.num_spec + 1
+            pv_spec.append(spec_row)
             first = max((n + q - 1) // self.block_size, 0)
             chunk = req.tokens[n : n + q] if not spec_row else [req.tokens[n]] + drafts
             assert len(chunk) == q, (rid, n, q, len(req.tokens), drafts)
@@ -400,6 +419,27 @@ class ShadowMambaRunner:
             sampled.append(toks)
             self.num_computed[s] = n_after
 
+        if self.pv is not None:
+            slots_n = 1 + self.num_spec
+            seq_lens = torch.tensor(
+                [n + q for n, q in zip(pre_n, qs)], dtype=torch.int32
+            )
+            aligned = torch.zeros(
+                len(self.mamba_gids), num_reqs, slots_n, dtype=torch.int32
+            )
+            for b, s in enumerate(slots):
+                first = max((int(seq_lens[b]) - 1) // self.block_size, 0)
+                for g in range(len(self.mamba_gids)):
+                    for i in range(slots_n):
+                        aligned[g, b, i] = max(self._block(g, s, first + i), 0)
+            self.pv.snap_forward(
+                req_ids,
+                seq_lens,
+                torch.tensor(qs).numpy(),
+                torch.tensor(pv_spec).numpy() if any(pv_spec) else None,
+                pv_accepted,
+                aligned,
+            )
         num_sampled = torch.tensor([len(t) for t in sampled], dtype=torch.int32)
         _scatter_num_accepted_kernel[(num_reqs,)](
             idx_mapping, num_sampled, self.num_accepted
@@ -407,6 +447,14 @@ class ShadowMambaRunner:
         self.ctx.run_fused_postprocess_align(
             num_reqs, self.num_accepted, self.state_idx, self.num_computed, idx_mapping
         )
+        if self.pv is not None:
+            self.pv.snap_postprocess(
+                num_reqs,
+                idx_mapping,
+                self.ctx.num_accepted_tokens_snapshot,
+                self.state_idx,
+                self.num_computed,
+            )
         draft_ids = None
         if self.num_spec:
             dec, props = [], []
@@ -456,6 +504,7 @@ def _run(
     steps: int = 500,
     skip_precopy: str | None = None,
     mamba_block: int = BLOCK,
+    make_ledger: Callable | None = None,
 ):
     init_none_hash(sha256)
     mamba_utils._TEMPORAL_TILES = 1  # tiling only splits the copy range
@@ -476,6 +525,8 @@ def _run(
         rnd=random.Random(seed + 1000),
         salts=salts,
     )
+    if make_ledger is not None:
+        runner.pv = make_ledger(scheduler, runner)
     if skip_precopy == "all":
         runner.skip_precopy = lambda rid: True
     elif skip_precopy == "hits":

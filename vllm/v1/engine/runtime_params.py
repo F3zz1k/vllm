@@ -1053,6 +1053,19 @@ def _register_builtin() -> None:
             kind="set",
         )
     )
+    V(
+        Verb(
+            "mamba.provenance",
+            "Arm or disarm the Mamba state ledger (engines started with "
+            "B70_MAMBA_PROVENANCE=1 or standby); its counters are the "
+            "state part 'mamba'.",
+            args={
+                "on": "bool, arm (true) or disarm (false)",
+                "reset": "bool, clear the counters when arming (default true)",
+            },
+            kind="set",
+        )
+    )
     P(
         Param(
             "ple.stats_interval_s",
