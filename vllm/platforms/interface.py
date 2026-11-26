@@ -1084,8 +1084,8 @@ class Platform:
                 ).page_size_bytes
                 # A drafter whose attention layers hold more KV per token than the
                 # target's (e.g. an EAGLE head with more KV heads) sets the common
-                # page; size the block for it too (lcm, as for the skip layers
-                # above), or every Mamba page is later padded up to the drafter's.
+                # page; size the block for it too, or every Mamba page is later
+                # padded up to the drafter's.
                 spec_config = vllm_config.speculative_config
                 if (
                     spec_config is not None
@@ -1107,10 +1107,17 @@ class Platform:
                     draft_page_size_1_token = backend_cls.customize_spec(
                         draft_spec
                     ).page_size_bytes
-                    if draft_page_size_1_token > attn_page_size_1_token:
-                        attn_page_size_1_token = lcm(
-                            attn_page_size_1_token, draft_page_size_1_token
-                        )
+                    # The larger page, not the lcm: when neither divides the
+                    # other (INT8 per-token-head scales give 544 and 576 bytes
+                    # for 1x256 and 2x128 heads) the lcm is many pages of either,
+                    # the planner then multiplies the target's and the drafter's
+                    # blocks by different factors, and the scheduler block (their
+                    # lcm) outgrows every prompt, so prefix caching never hits.
+                    # The target's smaller page is padded to the drafter's, as
+                    # any attention page that does not divide the largest one.
+                    attn_page_size_1_token = max(
+                        attn_page_size_1_token, draft_page_size_1_token
+                    )
 
         # Compute mamba page size
         model_cls, _ = ModelRegistry.resolve_model_cls(
