@@ -6,14 +6,11 @@ selector's projection. Each takes the compressed-tensors W8A8 method only when
 the checkpoint names it as INT8, and stays BF16 otherwise (never rounded at
 load). On CPU, with a reference for the INT8 linear kernel."""
 
-import json
-import os
 from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.nn.functional as F
-from safetensors.torch import save_file
 from torch import nn
 
 from tests.models.qwen4_exp.test_xpu_hc import _no_tp  # noqa: F401
@@ -24,13 +21,11 @@ from tests.models.qwen4_exp.test_xpu_hc_int8_up import (
     _RefKernel,
     _rtn8,
 )
-from vllm.model_executor.layers.fused_moe.router import int8_shadow
 from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import (
     can_fuse_gate_weights,
 )
 from vllm.model_executor.layers.linear import (
-    ReplicatedLinear,
     UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.quantization.compressed_tensors import (
@@ -181,13 +176,6 @@ def ref_kernel(monkeypatch):
     return _RefKernel.calls
 
 
-@pytest.fixture(autouse=True)
-def _no_shadows():
-    int8_shadow.clear()
-    yield
-    int8_shadow.clear()
-
-
 def _unquantized(layer: nn.Module) -> bool:
     return isinstance(layer.quant_method, UnquantizedLinearMethod)
 
@@ -216,7 +204,6 @@ def test_bf16_checkpoint_keeps_every_part_unquantized(ref_kernel, quant_config):
         assert _unquantized(layer), name
         assert getattr(layer, checkpoint_int8.INT8_ATTR) is False
     assert target.layers[0].mlp.gate.is_unquantized
-    assert target.layers[0].mlp.gate.routing_shadow is None
 
     w = _weights(1)
     loaded = _load(target, _checkpoint(w, set()))
@@ -365,107 +352,3 @@ def test_gate_weight_fusion_only_for_unquantized_gates(ref_kernel):
     assert not can_fuse_gate_weights(int8.gate, int8.shared_expert_gate)
     assert not can_fuse_gate_weights(None, bf16.shared_expert_gate)
     assert can_fuse_gate_weights(nn.Linear(4, 2), nn.Linear(4, 1))
-
-
-# --- routing agreement against a BF16 shadow ---------------------------------
-
-
-def _slots_differ(got_logits, want_logits) -> int:
-    got = torch.topk(got_logits.float(), TOP_K).indices
-    want = torch.topk(want_logits.float(), TOP_K).indices
-    same = (got.unsqueeze(-1) == want.unsqueeze(-2)).any(-1).sum()
-    return int(got.numel() - same)
-
-
-def _write_bf16_checkpoint(directory, weight: torch.Tensor) -> None:
-    name = "model.language_model.layers.0.mlp.gate.weight"
-    mtp = "mtp.layers.0.mlp.gate.weight"
-    save_file(
-        {name: weight.contiguous(), mtp: torch.zeros_like(weight)},
-        os.path.join(directory, "a.safetensors"),
-    )
-    with open(os.path.join(directory, "model.safetensors.index.json"), "w") as f:
-        json.dump({"weight_map": {name: "a.safetensors", mtp: "a.safetensors"}}, f)
-
-
-@pytest.mark.parametrize("source", ["dequant", "checkpoint"])
-def test_router_shadow_counts_differing_slots(
-    ref_kernel, monkeypatch, tmp_path, source
-):
-    w = _weights(4)
-    torch.manual_seed(5)
-    # The original router the INT8 one was calibrated from: here a perturbed
-    # copy, so that some slots move.
-    original = w["layers.0.mlp.gate"] + 0.05 * torch.randn(EXPERTS, HIDDEN)
-    if source == "checkpoint":
-        _write_bf16_checkpoint(str(tmp_path), original)
-        monkeypatch.setenv("VLLM_ROUTER_INT8_SHADOW", str(tmp_path))
-    else:
-        monkeypatch.setenv("VLLM_ROUTER_INT8_SHADOW", "dequant")
-    target = _Target(_ct([ROUTER]))
-    gate = target.layers[0].mlp.gate
-    assert gate.routing_shadow is not None
-    # The shared gate and BF16 gates never get one.
-    assert not hasattr(target.layers[0].mlp.shared_expert_gate, "routing_shadow")
-    tensors = _checkpoint(w, {"layers.0.mlp.gate"})
-    _load(target, tensors)
-
-    lines = []
-    monkeypatch.setattr(
-        int8_shadow.logger, "info", lambda msg, *a: lines.append(msg % a)
-    )
-    expected = 0
-    rows = 0
-    for seed in (6, 7):
-        x, _ = _inputs(seed)
-        logits, _ = gate(x)
-        q, s = (
-            tensors["layers.0.mlp.gate.weight"],
-            tensors["layers.0.mlp.gate.weight_scale"],
-        )
-        if source == "checkpoint":
-            ref = F.linear(x, original)
-        else:
-            ref = F.linear(x, (q.float() * s.float()))
-        expected += _slots_differ(logits, ref)
-        rows += x.shape[0]
-    # The second call reported the first forward; report the rest.
-    assert len(lines) == 1
-    int8_shadow.report()
-    assert len(lines) == 2
-    first, second = lines
-    for line in lines:
-        assert "routed slots differ" in line and "in 1 layers" in line
-    total = sum(int(line.split(" of ")[0].split(": ")[-1]) for line in lines)
-    assert total == expected, (lines, expected)
-    assert f"of {TOKENS * TOP_K} routed slots" in first
-    if source == "checkpoint":
-        assert expected > 0
-    # Counts cleared after a report.
-    int8_shadow.report()
-    assert len(lines) == 2
-
-
-def test_shadow_switch_rejects_a_bad_path(monkeypatch, tmp_path, ref_kernel):
-    monkeypatch.setenv("VLLM_ROUTER_INT8_SHADOW", str(tmp_path / "missing"))
-    with pytest.raises(ValueError, match="VLLM_ROUTER_INT8_SHADOW"):
-        _Target(_ct([ROUTER]))
-
-
-def test_shadow_dequant_orientation():
-    layer = SimpleNamespace(
-        prefix="p",
-        output_size=3,
-        input_size=5,
-        weight=torch.arange(15, dtype=torch.int8).reshape(3, 5),
-        weight_scale=torch.tensor([[1.0], [2.0], [0.5]]),
-    )
-    want = layer.weight.float() * layer.weight_scale
-    torch.testing.assert_close(
-        int8_shadow.dequantized_weight(layer, torch.float32), want
-    )
-    layer.weight = layer.weight.t()  # the INT8 kernels' [K, N] view
-    torch.testing.assert_close(
-        int8_shadow.dequantized_weight(layer, torch.float32), want
-    )
-    assert isinstance(ReplicatedLinear, type)

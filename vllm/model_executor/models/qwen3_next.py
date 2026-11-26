@@ -159,15 +159,13 @@ def build_router_gate(
     layer, or calibrated INT8 W8A8); never rounded at load. Its logits feed
     the softmax top-k (``num_experts_per_tok`` of ``num_experts``,
     renormalized when ``norm_topk_prob``), so an INT8 router changes routing
-    only through those logits; ``VLLM_ROUTER_INT8_SHADOW`` counts the routed
-    slots that move."""
+    only through those logits."""
     gate = GateLinear(
         config.hidden_size,
         config.num_experts,
         quant_config=_router_gate_quant_config(quant_config, prefix),
         prefix=prefix,
     )
-    gate.enable_routing_shadow(config.num_experts_per_tok)
     return checkpoint_int8.mark(gate, "router gate")
 
 
