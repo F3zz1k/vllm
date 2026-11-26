@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 
+from vllm.logger import init_logger
 from vllm.sampling_params import SamplingParams
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
@@ -14,8 +15,10 @@ from vllm.v1.worker.gpu.sample.logits_processor import LogitsContext
 from vllm.v1.worker.gpu.states import RequestState
 
 if TYPE_CHECKING:
-    from vllm.config.reasoning import ReasoningConfig
     from vllm.config.model import ModelConfig
+    from vllm.config.reasoning import ReasoningConfig
+
+logger = init_logger(__name__)
 
 _INT32_MAX = np.iinfo(np.int32).max
 _COLD_SCAN_BLOCK = 1024
@@ -54,22 +57,48 @@ class ThinkingBudgetState:
         self.guard_eos_token_ids = None
         self.guard_tool_start_id = -1
         if self.require_think_close:
-            if not self.enabled or model_config is None or reasoning_config.reasoning_parser != "qwen3":
-                raise ValueError("Thinking EOS guard requires initialized Qwen3 reasoning metadata")
+            if (
+                not self.enabled
+                or model_config is None
+                or reasoning_config.reasoning_parser != "qwen3"
+            ):
+                raise ValueError(
+                    "Thinking EOS guard requires initialized Qwen3 reasoning metadata"
+                )
             if len(start_ids) != 1 or len(natural_end_ids) != 1:
-                raise ValueError("Qwen3 EOS guard requires single-token reasoning markers")
+                raise ValueError(
+                    "Qwen3 EOS guard requires single-token reasoning markers"
+                )
             from vllm.tokenizers import cached_tokenizer_from_config
+
             tokenizer = cached_tokenizer_from_config(model_config=model_config)
             model_eos = model_config.hf_text_config.eos_token_id
             model_eos = model_eos if isinstance(model_eos, list) else [model_eos]
-            eos_ids = sorted({int(x) for x in [tokenizer.eos_token_id, *model_eos] if x is not None})
+            eos_ids = sorted(
+                {int(x) for x in [tokenizer.eos_token_id, *model_eos] if x is not None}
+            )
             if not eos_ids or set(eos_ids).intersection(start_ids + natural_end_ids):
                 raise ValueError("Ambiguous EOS/reasoning marker identities")
-            self.guard_eos_token_ids = torch.tensor(eos_ids, dtype=torch.int32, device=self.device)
+            self.guard_eos_token_ids = torch.tensor(
+                eos_ids, dtype=torch.int32, device=self.device
+            )
             tool_ids = tokenizer.encode("<tool_call>", add_special_tokens=False)
-            if len(tool_ids) != 1 or tokenizer.get_vocab().get("<tool_call>") != tool_ids[0]:
-                raise ValueError("Qwen3 tool transition must be one tokenizer control token")
+            if (
+                len(tool_ids) != 1
+                or tokenizer.get_vocab().get("<tool_call>") != tool_ids[0]
+            ):
+                raise ValueError(
+                    "Qwen3 tool transition must be one tokenizer control token"
+                )
             self.guard_tool_start_id = tool_ids[0]
+            logger.info_once(
+                "Thinking EOS guard (B70_THINKING_EOS_GUARD=1) active: EOS ids "
+                "%s masked while the initial reasoning segment is open; "
+                "closed by %s or tool opener %d",
+                eos_ids,
+                natural_end_ids,
+                self.guard_tool_start_id,
+            )
         if not self.enabled:
             return
 
@@ -111,10 +140,7 @@ class ThinkingBudgetState:
         budget = sampling_params.thinking_token_budget
         use_thinking_budget = budget is not None
         self.use_thinking_budget[req_idx] = use_thinking_budget
-        if budget is None:
-            budget = -1
-        else:
-            budget = min(budget, _INT32_MAX)
+        budget = -1 if budget is None else min(budget, _INT32_MAX)
         if use_thinking_budget or self.require_think_close:
             self._reset_reqs.append(req_idx)
         if self.thinking_token_budget.np[req_idx] != budget:
@@ -140,7 +166,10 @@ class ThinkingBudgetState:
 
     def apply(self, logits: torch.Tensor, ctx: LogitsContext) -> None:
         idx_mapping_np = ctx.idx_mapping_np
-        if not self.enabled or (not self.require_think_close and not np.any(self.use_thinking_budget[idx_mapping_np])):
+        if not self.enabled or (
+            not self.require_think_close
+            and not np.any(self.use_thinking_budget[idx_mapping_np])
+        ):
             return
 
         apply_thinking_budget(
@@ -160,7 +189,9 @@ class ThinkingBudgetState:
             self.reasoning_end_token_ids,
             initial_reasoning_start=self.initial_reasoning_start,
             prompt_len=self.req_states.prompt_len.gpu,
-            eos_token_ids=self.guard_eos_token_ids if self.require_think_close else None,
+            eos_token_ids=self.guard_eos_token_ids
+            if self.require_think_close
+            else None,
             tool_start_token_id=self.guard_tool_start_id,
         )
 
@@ -186,9 +217,15 @@ def _load_effective_token(
 
 @triton.jit
 def _initial_open_reasoning_start(
-    all_token_ids_ptr, stride, req_idx, prompt_len, total_len,
-    start_ids_ptr, end_ids_ptr,
-    TOOL_START_ID: tl.constexpr, BLOCK: tl.constexpr,
+    all_token_ids_ptr,
+    stride,
+    req_idx,
+    prompt_len,
+    total_len,
+    start_ids_ptr,
+    end_ids_ptr,
+    TOOL_START_ID: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
     # Resumed prefill may contain accepted output. Determine the initial phase
     # from the original prompt, then account for any already committed closure.
@@ -200,9 +237,12 @@ def _initial_open_reasoning_start(
     while hi > 0 and last_start < 0 and last_end < 0:
         lo = tl.maximum(hi - BLOCK, 0)
         offsets = lo + tl.arange(0, BLOCK)
-        tokens = tl.load(all_token_ids_ptr + req_idx * stride + offsets,
-                         mask=offsets < hi, other=-1)
-        last_start = tl.max(tl.where((offsets < hi) & (tokens == start_id), offsets, -1), 0)
+        tokens = tl.load(
+            all_token_ids_ptr + req_idx * stride + offsets, mask=offsets < hi, other=-1
+        )
+        last_start = tl.max(
+            tl.where((offsets < hi) & (tokens == start_id), offsets, -1), 0
+        )
         ended = (tokens == end_id) | (tokens == TOOL_START_ID)
         last_end = tl.max(tl.where((offsets < hi) & ended, offsets, -1), 0)
         hi = lo
@@ -210,8 +250,11 @@ def _initial_open_reasoning_start(
     lo = prompt_len
     while initial >= 0 and lo < total_len:
         offsets = lo + tl.arange(0, BLOCK)
-        tokens = tl.load(all_token_ids_ptr + req_idx * stride + offsets,
-                         mask=offsets < total_len, other=-1)
+        tokens = tl.load(
+            all_token_ids_ptr + req_idx * stride + offsets,
+            mask=offsets < total_len,
+            other=-1,
+        )
         ended = (offsets < total_len) & ((tokens == end_id) | (tokens == TOOL_START_ID))
         if tl.sum(ended.to(tl.int32), 0) > 0:
             initial = -1
@@ -294,8 +337,11 @@ def _update_committed_marker_cache_kernel(
                 end_match = end_match & (actual == expected)
 
             if EOS_GUARD and TOOL_START_ID >= 0:
-                token = tl.load(all_token_ids_ptr + req_state_idx * all_token_ids_stride + offs,
-                                mask=offs < block_hi, other=-1)
+                token = tl.load(
+                    all_token_ids_ptr + req_state_idx * all_token_ids_stride + offs,
+                    mask=offs < block_hi,
+                    other=-1,
+                )
                 end_match = end_match | ((offs < block_hi) & (token == TOOL_START_ID))
             last_start = tl.max(tl.where(start_match, offs, -1), axis=0)
             last_end = tl.max(tl.where(end_match, offs, -1), axis=0)
@@ -325,17 +371,24 @@ def _update_committed_marker_cache_kernel(
                     last_end = i
 
             if EOS_GUARD and TOOL_START_ID >= 0:
-                token = tl.load(all_token_ids_ptr + req_state_idx * all_token_ids_stride + i)
+                token = tl.load(
+                    all_token_ids_ptr + req_state_idx * all_token_ids_stride + i
+                )
                 if token == TOOL_START_ID:
                     last_end = i
 
     if EOS_GUARD:
         if initial_start == -2:
             initial_start = _initial_open_reasoning_start(
-                all_token_ids_ptr, all_token_ids_stride, req_state_idx,
-                tl.load(prompt_len_ptr + req_state_idx), total_len,
-                reasoning_start_token_ids_ptr, natural_reasoning_end_token_ids_ptr,
-                TOOL_START_ID=TOOL_START_ID, BLOCK=BLOCK,
+                all_token_ids_ptr,
+                all_token_ids_stride,
+                req_state_idx,
+                tl.load(prompt_len_ptr + req_state_idx),
+                total_len,
+                reasoning_start_token_ids_ptr,
+                natural_reasoning_end_token_ids_ptr,
+                TOOL_START_ID=TOOL_START_ID,
+                BLOCK=BLOCK,
             )
         elif initial_start >= 0 and last_end > initial_start:
             initial_start = -1
@@ -438,9 +491,15 @@ def _thinking_budget_kernel(
 
     if EOS_GUARD:
         for i in tl.range(total_len, effective_len):
-            token = _load_effective_token(all_token_ids_ptr, all_token_ids_stride,
-                                          input_ids_ptr, cur_req_first_pos,
-                                          req_state_idx, total_len, i)
+            token = _load_effective_token(
+                all_token_ids_ptr,
+                all_token_ids_stride,
+                input_ids_ptr,
+                cur_req_first_pos,
+                req_state_idx,
+                total_len,
+                i,
+            )
             if token == TOOL_START_ID:
                 last_end = i
         initial_start = tl.load(initial_reasoning_start_ptr + req_state_idx)
