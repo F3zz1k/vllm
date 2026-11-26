@@ -362,6 +362,7 @@ if TYPE_CHECKING:
     VLLM_XPU_HC_UP_TILE: str = ""
     VLLM_XPU_HC_DOWN_FOLD: int = 0
     VLLM_XPU_ATTN_META_ONCE: bool = False
+    VLLM_XPU_GDN_PREFILL_CHECKPOINTS: bool = False
     VLLM_XPU_MOE_ROUTE_FUSED: bool = False
     VLLM_XPU_MAILBOX_ALLREDUCE: bool = False
     VLLM_XPU_MAILBOX_ALLREDUCE_MAX_BYTES: int = 65536
@@ -2537,6 +2538,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (default) builds it in each layer. Read inside the attention custom op.
     "VLLM_XPU_ATTN_META_ONCE": lambda: bool(
         int(os.getenv("VLLM_XPU_ATTN_META_ONCE", "0"))
+    ),
+    # XPU GDN on the fused SYCL op, with prefix caching: 1 has the op write
+    # the prompt's last prefix-cache state from inside the final prefill
+    # chunk (vllm-xpu-kernels #705), so the scheduler does not split that
+    # chunk at the boundary. Needs a kernels build whose gdn_attention takes
+    # checkpoint_offsets. 0 (default): the chunk is split, as before. Read
+    # when the GDN layers are built; it changes the KV cache layout (one
+    # checkpoint block per request and Mamba group).
+    "VLLM_XPU_GDN_PREFILL_CHECKPOINTS": lambda: bool(
+        int(os.getenv("VLLM_XPU_GDN_PREFILL_CHECKPOINTS", "0"))
     ),
     # XPU fused MoE with expert parallelism and EPLB: 1 has the router's EPLB
     # mapping kernel write the experts' unowned sentinel for unrouted ids in
