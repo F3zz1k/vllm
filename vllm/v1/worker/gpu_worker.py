@@ -207,6 +207,13 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 
+
+def _provenance_resize(runner, old_blocks, new_blocks) -> None:
+    """B70_MAMBA_PROVENANCE: tell the state ledger the cache changed size."""
+    from vllm.v1.worker.mamba_provenance import notify_resize
+
+    notify_resize(runner, old_blocks, new_blocks)
+
 class AsyncIntermediateTensors(IntermediateTensors):
     """IntermediateTensors with lazy comm synchronization"""
 
@@ -1082,6 +1089,7 @@ class Worker(WorkerBase):
         """
         if getattr(self.model_runner, "extensible_kv_cache", None) is None:
             raise RuntimeError("The KV cache is not extensible.")
+        blocks_before = self.cache_config.num_gpu_blocks
         num_blocks = grow_kv_cache(
             self.model_runner,
             target_num_blocks,
@@ -1091,6 +1099,7 @@ class Worker(WorkerBase):
             **({"restore": True} if restore else {}),
         )
         self.cache_config.num_gpu_blocks = num_blocks
+        _provenance_resize(self.model_runner, blocks_before, num_blocks)
         return num_blocks
 
     def kv_cache_grow_report(self) -> dict | None:
@@ -1119,10 +1128,12 @@ class Worker(WorkerBase):
         """
         if getattr(self.model_runner, "extensible_kv_cache", None) is None:
             raise RuntimeError("The KV cache is not extensible.")
+        blocks_before = self.cache_config.num_gpu_blocks
         released = shrink_kv_cache(
             self.model_runner, num_blocks, reduce_min=_min_across_ranks
         )
         self.cache_config.num_gpu_blocks = num_blocks
+        _provenance_resize(self.model_runner, blocks_before, num_blocks)
         return released
 
     def runtime_control(

@@ -47,6 +47,9 @@ from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock, update_kv_cache_capacity
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
+from vllm.v1.core.sched.mamba_provenance import (
+    make_shipper as make_mamba_provenance_shipper,
+)
 from vllm.v1.core.sched.output import (
     CachedRequestData,
     GrammarOutput,
@@ -377,6 +380,9 @@ class Scheduler(SchedulerInterface):
         if hash_block_size is None:
             hash_block_size = block_size
         self.hash_block_size = hash_block_size
+        # B70_MAMBA_PROVENANCE: block hashes for the workers' Mamba state
+        # ledger; None (and no work) when the switch is off.
+        self._mamba_provenance = make_mamba_provenance_shipper(hash_block_size)
         self.kv_cache_manager = KVCacheManager(
             kv_cache_config=kv_cache_config,
             max_model_len=self.max_model_len,
@@ -1637,6 +1643,12 @@ class Scheduler(SchedulerInterface):
                         )
                     self._reserve_parked(request)
                     self._set_kv_fetch_stage(request, KV_FETCH_IN_PROGRESS)
+                    if self._mamba_provenance is not None:
+                        self._mamba_provenance.note_external(
+                            request.request_id,
+                            num_new_local_computed_tokens,
+                            num_external_computed_tokens,
+                        )
                     skip_request(request_queue)
                     continue
 
@@ -1646,6 +1658,12 @@ class Scheduler(SchedulerInterface):
                 if num_external_computed_tokens > 0:
                     # load_kv_async is False here
                     has_sync_kv_loads = True
+                    if self._mamba_provenance is not None:
+                        self._mamba_provenance.note_external(
+                            request.request_id,
+                            num_new_local_computed_tokens,
+                            num_external_computed_tokens,
+                        )
                 if self.collect_stats:
                     request.record_event(
                         EngineCoreEventType.SCHEDULED, scheduled_timestamp
@@ -1844,6 +1862,10 @@ class Scheduler(SchedulerInterface):
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
             skip_drafts=not drafts_needed,
         )
+        if self._mamba_provenance is not None:
+            scheduler_output.mamba_provenance = self._mamba_provenance.collect(
+                self.requests
+            )
 
         # NOTE(Kuntai): this function is designed for multiple purposes:
         # 1. Plan the KV cache store
@@ -3316,6 +3338,8 @@ class Scheduler(SchedulerInterface):
 
         self.encoder_cache_manager.free(request)
         self._pending_encoder_input_ids.pop(request.request_id, None)
+        if self._mamba_provenance is not None:
+            self._mamba_provenance.on_finished(request)
         request_id = request.request_id
         self.finished_req_ids.add(request_id)
         if self.finished_req_ids_dict is not None:
