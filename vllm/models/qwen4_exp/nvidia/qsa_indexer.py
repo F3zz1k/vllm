@@ -124,6 +124,7 @@ class QSAIndexer(nn.Module):
         from .ops.qsa_indexer import (
             QSA_TOPK_BACKENDS,
             init_gvr2,
+            reserve_qsa_prefill_scratch,
             use_gvr2_topk,
         )
 
@@ -136,6 +137,10 @@ class QSAIndexer(nn.Module):
         # Width 64 is float4-aligned, so this only checks platform and k.
         if use_gvr2_topk(self.topk_backend, self.token_topk // self.compress_ratio, 64):
             init_gvr2(vllm_config.scheduler_config.max_num_batched_tokens)
+        # Reserve the prefill scratch with the weights, so the memory profile
+        # counts it before it sizes the KV pool. Shared by all QSA layers.
+        if torch.get_default_device().type not in ("cpu", "meta"):
+            reserve_qsa_prefill_scratch()
         self.rotary_emb = rotary_emb
         self.use_fused_pre_indexer = _supports_fused_pre_indexer(
             rotary_emb,
