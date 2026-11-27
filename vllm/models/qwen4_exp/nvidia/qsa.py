@@ -12,7 +12,6 @@ import torch
 from torch import nn
 from transformers import Qwen4ExpTextConfig
 
-import vllm.envs as envs
 from vllm import _custom_ops as ops
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig, get_current_vllm_config_or_none
@@ -74,7 +73,7 @@ from vllm.v1.kv_cache_interface import (
 from ..common.qsa import Qwen4ExpQSAMetadata, Qwen4ExpQSAMetadataBuilder
 from ..common.qsa_indexer import QSAIndexerMetadata, qsa_kv_cache_dtype
 from . import model
-from .ops.qsa_indexer import _TOPK_WORKSPACE_BYTES
+from .ops.qsa_indexer import reserve_qsa_prefill_scratch
 from .qsa_indexer import QSAIndexer
 
 logger = init_logger(__name__)
@@ -918,12 +917,14 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         if isinstance(metadata, list):
             metadata = metadata[0]
         if not isinstance(metadata, dict):
-            # Profiling/dummy run: the indexer allocates its selection scratch
-            # on demand, so touch its peak here for the memory profiler (as
-            # sparse_attn_indexer does): the prefill logits budget or the
-            # worst-case decode logits [decode tokens, compressed columns],
-            # plus the top-k workspace.
-            logits_bytes = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
+            # Profiling/dummy run: no prefill runs here. Reserve the prefill
+            # scratch (logits budget and top-k workspace) and hold it, so the
+            # profile counts it as resident memory and the KV pool is sized
+            # after it. This is a no-op when the indexer already reserved it
+            # at init. The decode logits are per-call: touch their worst case
+            # [decode tokens, compressed columns] for the profile peak.
+            reserve_qsa_prefill_scratch(output.device)
+            logits_bytes = 0
             cfg = get_current_vllm_config_or_none()
             if cfg is not None:
                 spec = cfg.speculative_config
@@ -937,11 +938,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                     block_size, self.indexer.compress_ratio
                 )
                 logits_bytes = max(logits_bytes, decode_tokens * columns * 4)
-            _ = torch.empty(
-                logits_bytes + _TOPK_WORKSPACE_BYTES,
-                dtype=torch.uint8,
-                device=output.device,
-            )
+            if logits_bytes:
+                _ = torch.empty(logits_bytes, dtype=torch.uint8, device=output.device)
             output.zero_()
             return
         main_metadata = cast(Qwen4ExpQSAMetadata, metadata[self.layer_name])

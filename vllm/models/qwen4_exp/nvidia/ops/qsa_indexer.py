@@ -796,6 +796,44 @@ def qsa_select_paged_decode(
     )
 
 
+# Prefill scratch (the logits budget and the top-k workspace), one pair per
+# device, shared by every QSA layer. It is allocated once, before the memory
+# profile measures the model, and kept: the profile then counts it as resident
+# memory and the KV pool is sized after it. A per-call allocation is invisible
+# to the profile (the profile run carries no attention metadata, so no prefill
+# runs) and must be found as one contiguous block at the first long prefill.
+_prefill_scratch: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def qsa_prefill_scratch_bytes(max_columns: int = 0) -> int:
+    """Bytes of the prefill logits scratch: the VLLM_SPARSE_INDEXER_MAX_LOGITS_MB
+    budget, or one full row of `max_columns` fp32 logits if that is larger."""
+    return max(envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024, max_columns * 4)
+
+
+def reserve_qsa_prefill_scratch(
+    device: torch.device | str | None = None, max_columns: int = 0
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return the shared (logits, top-k) prefill scratch of `device`.
+
+    Allocates it on first use and grows it only if a later caller needs more.
+    `device=None` is the default device.
+    """
+    device = torch.empty(0, device=device).device
+    logits_numel = qsa_prefill_scratch_bytes(max_columns) // 4
+    entry = _prefill_scratch.get(device)
+    if entry is not None and entry[0].numel() >= logits_numel:
+        return entry
+    # Release the old pair first, so growing never holds both.
+    _prefill_scratch.pop(device, None)
+    entry = (
+        torch.empty(logits_numel, dtype=torch.float32, device=device),
+        torch.empty(_TOPK_WORKSPACE_BYTES, dtype=torch.uint8, device=device),
+    )
+    _prefill_scratch[device] = entry
+    return entry
+
+
 def qsa_select_paged_prefill(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -836,15 +874,12 @@ def qsa_select_paged_prefill(
     )
 
     # chunk the inputs to keep temp logits below VLLM_SPARSE_INDEXER_MAX_LOGITS_MB
-    # always allocate the worst case to avoid memory fragmentation.
     max_logits_bytes = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
     rows_per_chunk = max(1, max_logits_bytes // (logits_width * 4))
 
-    budget_bytes = max(max_logits_bytes, page_table.shape[1] * k_cache.shape[1] * 4)
-    logits_workspace = q.new_empty(budget_bytes // 4, dtype=torch.float32)
-
-    topk_workspace = torch.empty(
-        (_TOPK_WORKSPACE_BYTES,), dtype=torch.uint8, device=q.device
+    # The scratch is reserved at init and held, so no allocation happens here.
+    logits_workspace, topk_workspace = reserve_qsa_prefill_scratch(
+        q.device, page_table.shape[1] * k_cache.shape[1]
     )
 
     for query_start in range(0, rows, rows_per_chunk):
