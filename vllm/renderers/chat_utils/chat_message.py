@@ -617,6 +617,11 @@ def parse_chat_message_content(
     role = message["role"]
     content = message.get("content")
     reasoning = message.get("reasoning")
+    if reasoning is None:
+        # Many OpenAI-compatible clients and gateways replay an earlier turn's
+        # thinking under the deprecated name. Without this alias the template
+        # renders an empty think block and the model loses its own plan.
+        reasoning = message.get("reasoning_content")
 
     if isinstance(reasoning, dict) and reasoning.get("type") == "prompt_embeds":
         reasoning = parse_chat_message_content_parts(

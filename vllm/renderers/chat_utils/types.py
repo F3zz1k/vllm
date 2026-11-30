@@ -306,6 +306,10 @@ class CustomChatCompletionMessageParam(TypedDict, total=False):
     reasoning: str | ChatCompletionContentPartPromptEmbedsParam | None
     """The reasoning content for interleaved thinking."""
 
+    reasoning_content: str | None
+    """Deprecated alias of `reasoning`, still sent by most OpenAI-compatible
+    clients and gateways. Read only when `reasoning` is absent."""
+
     tools: list[ChatCompletionFunctionToolParam] | None
     """The tools for developer role."""
 
