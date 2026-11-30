@@ -70,6 +70,53 @@ def test_assistant_reasoning_is_mirrored_to_reasoning_content():
     assert conv_msg.get("reasoning_content") == "2+2 equals 4"
 
 
+def test_assistant_legacy_reasoning_content_is_accepted():
+    """A replayed turn that carries only `reasoning_content` keeps its thinking."""
+    conv_msg = _parse_one(
+        {
+            "role": "assistant",
+            "content": "",
+            "reasoning_content": "plan: read the docs first",
+            "tool_calls": [
+                {
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "exec", "arguments": "{}"},
+                }
+            ],
+        }
+    )
+
+    assert conv_msg.get("reasoning") == "plan: read the docs first"
+    assert conv_msg.get("reasoning_content") == "plan: read the docs first"
+    assert len(conv_msg.get("tool_calls", [])) == 1
+
+
+def test_assistant_reasoning_wins_over_reasoning_content():
+    """When a client sends both names, the current field is the one used."""
+    conv_msg = _parse_one(
+        {
+            "role": "assistant",
+            "content": "4",
+            "reasoning": "current",
+            "reasoning_content": "legacy",
+        }
+    )
+
+    assert conv_msg.get("reasoning") == "current"
+    assert conv_msg.get("reasoning_content") == "current"
+
+
+def test_non_assistant_reasoning_content_is_not_mirrored():
+    """The alias follows the same rule as `reasoning`: assistant turns only."""
+    conv_msg = _parse_one(
+        {"role": "user", "content": "Hi", "reasoning_content": "should be ignored"}
+    )
+
+    assert "reasoning" not in conv_msg
+    assert "reasoning_content" not in conv_msg
+
+
 def test_assistant_without_reasoning_sets_neither_field():
     """No reasoning in, no reasoning keys out: no empty thinking block in templates."""
     conv_msg = _parse_one({"role": "assistant", "content": "Hi"})
