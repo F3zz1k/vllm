@@ -46,6 +46,7 @@ from vllm.model_executor.layers.fused_moe.xpu_expert_temperature import (
     class_readout,
     classify,
 )
+from vllm.model_executor.utils import is_weights_pre_processed
 from vllm.platforms import current_platform
 from vllm.v1 import runtime_debug
 
@@ -794,6 +795,10 @@ class ExpertTiers:
         self.fast_map: torch.Tensor | None = None
         self.slow_map: torch.Tensor | None = None
         self._impls: tuple[Any, Any] | None = None
+        # The fast impl whose weights are in the kernel's layout, as
+        # `XPUExperts._prepacked_impl` is for the non-tiered one: one record,
+        # so no later call packs the same impl twice.
+        self._prepacked_impl: Any | None = None
         # Physical expert id of each local slot.
         self.slot_global = [-1] * num_local
         for g, slot in local_of.items():
@@ -1919,6 +1924,24 @@ class ExpertTiers:
                 expert_map=self.fast_map,
                 **common,
             )
+            # #69826 moved the [E, N, K] -> grouped-GEMM (blocked s4) relayout
+            # out of the constructor into `prepack_weights()`; kernels before
+            # 0.1.18 relayout in the constructor and have no such method, so
+            # there is nothing to call there. Packed here, before
+            # `_adopt_fast_rows` below hands these rows to the reserved device
+            # range, because only the committed rows have memory behind them.
+            # Fast tier only, never `slow`: `slow.w13` is reassigned to
+            # `sw13.view(torch.int8)` below, and a `.view()` does not inherit
+            # the `xpu_fused_moe` marker set on `sw13`, so `prepack_weights`
+            # would not see it and would relayout slow rows that are already
+            # in kernel layout. `XPUExperts._prepack` is not reused: `xpu_moe`
+            # imports this module at module scope, and it records on an
+            # XPUExperts this object holds no reference to.
+            prepack = getattr(fast, "prepack_weights", None)
+            if prepack is not None and fast is not self._prepacked_impl:
+                if not is_weights_pre_processed():
+                    prepack()
+                self._prepacked_impl = fast
             sw13, sw2 = self.slow_views["w13"], self.slow_views["w2"]
             # already signed int4, in kernel layout
             sw13.xpu_fused_moe = True  # type: ignore[attr-defined]

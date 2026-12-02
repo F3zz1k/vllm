@@ -305,6 +305,45 @@ def _built_layer(monkeypatch, fast=2, local=5):
     return layer, experts, tiers
 
 
+class _K018XpuFusedMoe:
+    """`XpuFusedMoe` as of kernels 0.1.18 (#69826): the constructor only binds
+    and `prepack_weights()` does the relayout, guarded by the marker the way
+    the kernels' is."""
+
+    def __init__(self, w13, w13_scales, w13_bias, w2, w2_scales, w2_bias, **kw):
+        self.w13, self.w2 = w13, w2
+        self.gemm1_wei_scales, self.gemm2_wei_scales = w13_scales, w2_scales
+        self.expert_map = kw["expert_map"]
+        self.prepacked = 0
+
+    def prepack_weights(self) -> None:
+        if hasattr(self.w13, "xpu_fused_moe"):
+            return
+        for w in (self.w13, self.w2):
+            w.data = (w.data ^ 0x88).view(torch.int8).clone()
+        self.w13.xpu_fused_moe = True
+        self.prepacked += 1
+
+
+def test_a_018_wheel_packs_the_fast_tier_once_and_never_the_slow(monkeypatch):
+    """`impls` is the tier path's only pack site: the fast impl is packed at
+    construction (before `_adopt_fast_rows`), the slow rows are not, and a
+    second `finalize_weight_storage` does not pack the fast tier again."""
+    layer, experts, tiers = _built_layer(monkeypatch)
+    monkeypatch.setattr(xpu_moe, "XpuFusedMoe", _K018XpuFusedMoe, raising=False)
+    monkeypatch.setattr(xt, "_xpu_fused_moe", lambda: _K018XpuFusedMoe)
+    experts.finalize_weight_storage(layer)
+    fast, slow = tiers._impls
+    assert isinstance(fast, _K018XpuFusedMoe) and isinstance(slow, _K018XpuFusedMoe)
+    assert fast.prepacked == 1
+    assert slow.prepacked == 0
+    # slot s holds signed bytes (s + 1): packed once, not twice (that is 0)
+    assert [int(fast.w2[s].reshape(-1)[0]) for s in range(2)] == [1, 2]
+    experts.finalize_weight_storage(layer)  # builds nothing new
+    assert tiers._impls == (fast, slow)
+    assert fast.prepacked == 1 and slow.prepacked == 0
+
+
 def test_eplb_sees_both_tiers_as_the_kernel_tensors(monkeypatch):
     layer, experts, tiers = _built_layer(monkeypatch)
     experts.finalize_weight_storage(layer)  # what get_expert_weights runs first

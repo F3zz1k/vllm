@@ -828,17 +828,25 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         return list(self.tiers.eplb_weights())
 
     def finalize_weight_storage(self, layer: torch.nn.Module) -> None:
-        """Build (and pack) the XpuFusedMoe now, so the kernel's layout lands
-        before EPLB (or anything else) takes views of the expert tensors."""
+        """Build the XpuFusedMoe now, so the kernel's layout lands before EPLB
+        (or anything else) takes views of the expert tensors.
+
+        Both branches pack. A non-tiered layer is packed here (`_prepack`
+        below); a tiered one is packed in `ExpertTiers.impls`, which calls the
+        fast impl's `prepack_weights()` right after building it and never the
+        slow rows, already in kernel layout.
+        """
         w13 = getattr(layer, "w13_weight", None)
         w2 = getattr(layer, "w2_weight", None)
         if w13 is None or w2 is None:
             return
         if self.tiers is not None:
-            # Built here, before the views are handed to EPLB. Prepacking the
-            # fast tier has to happen inside `ExpertTiers.impls` instead: it
-            # is adopted into a reserved range there, and only the committed
-            # rows have memory behind them.
+            # Built here, before the views are handed to EPLB. The pack lives
+            # in `ExpertTiers.impls`: it must run between the fast tier's
+            # construction and `_adopt_fast_rows`, which adopts it into a
+            # reserved range where only the committed rows have memory, and
+            # it must not run for the slow tier (`slow.w13` is a `.view()` of
+            # rows already in kernel layout).
             self._tier_impls(w13, w2, self.moe_config.experts_per_token)
             return
         if self.fused_moe_impl is not None:
