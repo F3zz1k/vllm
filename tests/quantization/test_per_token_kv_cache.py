@@ -546,6 +546,7 @@ def test_process_weights_sets_placeholder_scales(kv_cache_dtype: str):
 @pytest.mark.parametrize("num_heads", [(4, 4)])
 @pytest.mark.parametrize("head_size", [128])
 @pytest.mark.parametrize("block_size", [16])
+@pytest.mark.parametrize("interleaved", [False, True])
 @pytest.mark.parametrize("seq_threshold_3D", [0, 8])
 @torch.inference_mode()
 def test_triton_unified_attention_per_token_head_scale(
@@ -555,6 +556,7 @@ def test_triton_unified_attention_per_token_head_scale(
     num_heads: tuple[int, int],
     head_size: int,
     block_size: int,
+    interleaved: bool,
     seq_threshold_3D: int,
 ):
     """End-to-end: quantized KV with per-token-head scale caches."""
@@ -677,33 +679,43 @@ def test_triton_unified_attention_per_token_head_scale(
             qcfg.cache_dtype
         )
 
-    # Read through the backend's packed cache, as when serving.
-    impl = TritonAttentionImpl(
-        num_heads=num_query_heads,
-        head_size=head_size,
-        scale=scale,
-        num_kv_heads=num_kv_heads,
-        alibi_slopes=None,
-        sliding_window=None,
-        kv_cache_dtype=qcfg.kv_cache_dtype_str,
-    )
-    spec = AttentionSpec(
-        block_size=block_size,
-        num_kv_heads=num_kv_heads,
-        head_size=head_size,
-        dtype=qcfg.cache_dtype,
-        kv_quant_mode=qcfg.kv_quant_mode,
-    )
-    content = TritonAttentionBackend.customize_spec(spec).state_content_size_bytes
-    kv_cache = torch.empty(
-        num_blocks, num_kv_heads, block_size, content, dtype=qcfg.cache_dtype
-    )
-    key_cache, value_cache = impl._pth_key_value_caches(kv_cache)
-    key_cache[..., : key_cache_q.shape[-1]].copy_(key_cache_q)
-    value_cache[..., : value_cache_q.shape[-1]].copy_(value_cache_q)
-    assert impl._k_scale_cache is not None and impl._v_scale_cache is not None
-    k_scale_cache = impl._k_scale_cache.copy_(k_scale_cache)
-    v_scale_cache = impl._v_scale_cache.copy_(v_scale_cache)
+    if interleaved:
+        # Read through the backend's packed cache, as when serving: K and V
+        # share one per-slot buffer, `[K(hs) | scale | V(hs) | scale]`, so the
+        # kernel loads K/V tiles at the engine pitch (and, with TD off, takes
+        # the alignment `kv_tile_alignment` measures from that one buffer).
+        impl = TritonAttentionImpl(
+            num_heads=num_query_heads,
+            head_size=head_size,
+            scale=scale,
+            num_kv_heads=num_kv_heads,
+            alibi_slopes=None,
+            sliding_window=None,
+            kv_cache_dtype=qcfg.kv_cache_dtype_str,
+        )
+        spec = AttentionSpec(
+            block_size=block_size,
+            num_kv_heads=num_kv_heads,
+            head_size=head_size,
+            dtype=qcfg.cache_dtype,
+            kv_quant_mode=qcfg.kv_quant_mode,
+        )
+        content = TritonAttentionBackend.customize_spec(spec).state_content_size_bytes
+        kv_cache = torch.empty(
+            num_blocks, num_kv_heads, block_size, content, dtype=qcfg.cache_dtype
+        )
+        key_cache, value_cache = impl._pth_key_value_caches(kv_cache)
+        key_cache[..., : key_cache_q.shape[-1]].copy_(key_cache_q)
+        value_cache[..., : value_cache_q.shape[-1]].copy_(value_cache_q)
+        assert impl._k_scale_cache is not None
+        assert impl._v_scale_cache is not None
+        k_scale_cache = impl._k_scale_cache.copy_(k_scale_cache)
+        v_scale_cache = impl._v_scale_cache.copy_(v_scale_cache)
+    else:
+        # Two separate contiguous caches: V is not addressable from K, so
+        # `kv_tile_alignment` reports `v_align == 1` and the kernel keeps the
+        # plain pointer path for V.
+        key_cache, value_cache = key_cache_q, value_cache_q
 
     cu_query_lens = torch.tensor([0] + query_lens, dtype=torch.int32).cumsum(
         dim=0, dtype=torch.int32

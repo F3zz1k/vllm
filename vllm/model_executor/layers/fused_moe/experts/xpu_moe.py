@@ -47,6 +47,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp8Dynamic,
     kMxfp8Static,
 )
+from vllm.model_executor.utils import is_weights_pre_processed
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
@@ -663,6 +664,10 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
     # whose quant config refreshes it on a rebuild; set in __init__, with
     # class defaults for instances built without it.
     _weight_bindings: tuple[torch.Tensor, torch.Tensor] | None = None
+    # The impl whose weights are already in the kernel's layout: prepack runs
+    # once per built impl (#69826), and never when the weight cache handed
+    # over runtime-format bytes (is_weights_pre_processed).
+    _prepacked_impl: "XpuFusedMoe | None" = None
     _layer: "RoutedExperts | None" = None
 
     def __init__(
@@ -681,6 +686,7 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         self.gemm1_clamp_limit = quant_config.gemm1_clamp_limit
         self.fused_moe_impl: XpuFusedMoe | None = None
         self._weight_bindings: tuple[torch.Tensor, torch.Tensor] | None = None
+        self._prepacked_impl: XpuFusedMoe | None = None
         self._layer: RoutedExperts | None = None
         self._lora_ones = torch.empty(0)
         is_xe2_or_xe3 = torch.ops._xpu_C.is_xe2_arch() or torch.ops._xpu_C.is_xe3_arch()
@@ -758,8 +764,9 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         ):
             w1 = w1.view(torch.float4_e2m1fn_x2)
             w2 = w2.view(torch.float4_e2m1fn_x2)
-        # XpuFusedMoe relayouts the loaded [E, N, K] weights and scales for
-        # this device's grouped GEMM, rebinding the parameters' storage.
+        # A bind only: #69826 moved the [E, N, K] -> grouped-GEMM relayout out
+        # of the constructor, so the parameters' storage is untouched here.
+        # `prepack_weights()` does that, via `_prepack` below.
         self.fused_moe_impl = XpuFusedMoe(
             w13=w1,
             w13_scales=self.w1_scale,
@@ -786,6 +793,22 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             self.moe_config.num_local_experts,
         )
 
+    def _prepack(self, impl: "XpuFusedMoe") -> None:
+        """Settle one built impl's weights in the kernel's layout, once.
+
+        #69826 moved the relayout out of the constructor into
+        `prepack_weights()`; kernels before 0.1.18 relayout in the constructor
+        and have no `prepack_weights`, so there is nothing to call there.
+        Skipped when the weight cache already delivered runtime-format bytes
+        (`is_weights_pre_processed`): those are packed already.
+        """
+        if impl is self._prepacked_impl:
+            return
+        prepack = getattr(impl, "prepack_weights", None)
+        if prepack is not None and not is_weights_pre_processed():
+            prepack()
+        self._prepacked_impl = impl
+
     def _tier_impls(self, w1: torch.Tensor, w2: torch.Tensor, topk: int):
         assert self.tiers is not None
         assert self.w1_scale is not None and self.w2_scale is not None
@@ -805,13 +828,17 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         return list(self.tiers.eplb_weights())
 
     def finalize_weight_storage(self, layer: torch.nn.Module) -> None:
-        """Build the XpuFusedMoe now, so its relayout lands before EPLB (or
-        anything else) takes views of the expert tensors."""
+        """Build (and pack) the XpuFusedMoe now, so the kernel's layout lands
+        before EPLB (or anything else) takes views of the expert tensors."""
         w13 = getattr(layer, "w13_weight", None)
         w2 = getattr(layer, "w2_weight", None)
         if w13 is None or w2 is None:
             return
         if self.tiers is not None:
+            # Built here, before the views are handed to EPLB. Prepacking the
+            # fast tier has to happen inside `ExpertTiers.impls` instead: it
+            # is adopted into a reserved range there, and only the committed
+            # rows have memory behind them.
             self._tier_impls(w13, w2, self.moe_config.experts_per_token)
             return
         if self.fused_moe_impl is not None:
@@ -824,6 +851,8 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             getattr(layer, "expert_map", None),
             layer_name=getattr(layer, "layer_name", None),
         )
+        assert self.fused_moe_impl is not None
+        self._prepack(self.fused_moe_impl)
 
     def workspace_shapes(
         self,
@@ -857,7 +886,7 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         activation: MoEActivation,
         expert_map: torch.Tensor | None,
     ) -> None:
-        """Reuse the provider while its source weight bindings remain unchanged."""
+        """Bind XpuFusedMoe without prepacking; reuse while weight bindings match."""
         if self._weights_match(w1, w2):
             return
         if self._layer is not None:
@@ -866,7 +895,33 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             )
             assert quant_config is not None
             self.quant_config = quant_config
+        # #69826 moved the kernel's own relayout out of the constructor into
+        # `prepack_weights()`, so the bind is just a bind. `_build_impl` stays
+        # the one place that constructs XpuFusedMoe (and the one that knows
+        # the mxfp4 view); whoever settles the layout calls `_prepack`.
         self._build_impl(w1, w2, topk, activation, expert_map)
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        """Bind XpuFusedMoe and prepack weights in place for this device's GEMM."""
+        self._layer = cast("RoutedExperts", layer)
+        if self.tiers is not None:
+            # Tiered experts build their own impls over the tiered store
+            # (`finalize_weight_storage` -> `_tier_impls`), and those must be
+            # the first thing the bytes see: a full-size impl here would
+            # relayout the rows the tier views address.
+            return
+        self.initialize_weights(
+            self._layer.w13_weight,
+            self._layer.w2_weight,
+            self.moe_config.experts_per_token,
+            self._layer.activation,
+            self._layer.expert_map,
+        )
+        assert self.fused_moe_impl is not None
+        # Prepacked once: `_prepack` carries the is_weights_pre_processed()
+        # guard and the record of the impl it already settled, so a second
+        # call (or `finalize_weight_storage` afterwards) does nothing.
+        self._prepack(self.fused_moe_impl)
 
     def apply(
         self,
@@ -901,8 +956,11 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             self._weight_bindings is not None and not self._weights_match(w1, w2)
         ):
             # Built here when finalize_weight_storage did not run, and rebuilt
-            # when a weight reload binds new tensors.
+            # when a weight reload binds new tensors. A fresh bind is unpacked
+            # (#69826), so it is packed before the first apply reads it.
             self.initialize_weights(w1, w2, topk_ids.size(-1), activation, expert_map)
+            assert self.fused_moe_impl is not None
+            self._prepack(self.fused_moe_impl)
         assert self.fused_moe_impl is not None
         impl = staged_impl(self.fused_moe_impl, hidden_states.size(0), "experts")
         ep_kwargs: dict = {}
@@ -1382,19 +1440,6 @@ class XPUExpertsFp8(XPUExperts):
         ]
         return (weight_key, activation_key) in SUPPORTED_W_A
 
-    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        """Prepare layout before reload restores the captured parameter storage."""
-        self._layer = cast("RoutedExperts", layer)
-        self.initialize_weights(
-            self._layer.w13_weight,
-            self._layer.w2_weight,
-            self.moe_config.experts_per_token,
-            self._layer.activation,
-            self._layer.expert_map,
-        )
-        # Reload can restore different Parameters; post-load or first use
-        # rebinds only when those final objects differ from this preparation.
-
 
 class XPUExpertsMxFp8(XPUExpertsFp8):
     def __init__(
@@ -1576,10 +1621,6 @@ class XPUExpertsW4A8Int(XPUExpertsWNA16):
 
 
 class XPUExpertsMxFp4(XPUExperts):
-    @staticmethod
-    def supports_lora() -> bool:
-        return False
-
     def __init__(
         self,
         moe_config: FusedMoEConfig,

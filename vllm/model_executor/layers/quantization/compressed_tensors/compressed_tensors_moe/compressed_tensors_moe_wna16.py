@@ -366,11 +366,7 @@ class CompressedTensorsWNA16MoEMethod(CompressedTensorsMoEMethod):
             backend=self.wna16_backend,
             routing_tables=layer._expert_routing_tables(),
         )
-
-        if self.wna16_backend == WNA16MoEBackend.ZEN_CPU:
-            # Monolithic experts route inside apply(), so like the unquantized
-            # CPU path they need the router config that only the layer carries.
-            self.moe_kernel.fused_experts.process_weights_after_loading(layer)
+        self.moe_kernel.fused_experts.process_weights_after_loading(layer)
 
         # Expert slots in tiers (XPU, --cpu-offload-per-expert): the slots off
         # the card were loaded into CPU twins; lay them out and wire the kernel.

@@ -742,7 +742,13 @@ class AutoGPTQMoEMethod(FusedMoEMethodBase):
             routing_tables=layer._expert_routing_tables(),
         )
         if layer.expert_tiers is not None:
+            # Tiered experts own their impls and their placement: ExpertTiers
+            # finalize runs first and builds the tier kernels when EPLB asks
+            # (finalize_weight_storage), so the load-time bind/prepack below
+            # is the non-tier path's.
             layer.expert_tiers.finalize(layer, self.moe_kernel)
+        else:
+            self.moe_kernel.fused_experts.process_weights_after_loading(layer)
 
     @property
     def supports_eplb(self) -> bool:

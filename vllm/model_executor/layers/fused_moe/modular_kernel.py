@@ -5,7 +5,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 from math import prod
-from typing import Any, final
+from typing import TYPE_CHECKING, Any, final
 
 import torch
 
@@ -49,6 +49,9 @@ from vllm.v1.worker.ubatching import (
     dbo_yield,
 )
 from vllm.v1.worker.workspace import current_workspace_manager
+
+if TYPE_CHECKING:
+    pass
 
 logger = init_logger(__name__)
 
@@ -612,6 +615,11 @@ class FusedMoEExperts(ABC):
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:  # noqa: B027
         pass
+
+    # Experts whose kernels need a load-time FP8 weight layout may define
+    # `prepare_fp8_weights(layer, w13, w2, w13_scale, w2_scale, w13_input_scale,
+    # w2_input_scale) -> (w13, w2, w13_scale, w2_scale)` as a static method.
+    # It is optional: without it, the loaded weights are used as is.
 
     def finalize_weight_storage(self, layer: torch.nn.Module) -> None:  # noqa: B027
         """Settle the storage of the layer's expert tensors.

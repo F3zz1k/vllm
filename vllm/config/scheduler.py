@@ -115,6 +115,11 @@ class SchedulerConfig:
     queued and running requests. Only applies when
     long_prefill_token_threshold is nonzero."""
 
+    pp_microbatch_min_tokens: int = Field(default=4096, ge=0)
+    """Pipeline parallelism only. Size prefill chunks at the uncached prefill
+    backlog / pp_size, but not below this value, so they fill every stage.
+    0 disables."""
+
     mamba_align_fill_budget: bool = False
     """With Mamba cache mode "align", prefill chunks that do not finish the
     prompt end on a Mamba block boundary. When the next waiting request's
@@ -355,6 +360,7 @@ class SchedulerConfig:
             "max_num_inflight_kv_loads",
             "long_prefill_token_threshold",
             "long_prefill_token_threshold_adaptive",
+            "pp_microbatch_min_tokens",
             "mamba_align_fill_budget",
             "max_num_queued_reqs",
             "max_num_queued_tokens",
