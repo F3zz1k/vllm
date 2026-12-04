@@ -136,6 +136,11 @@ DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
         "Qwen4ExpForCausalLM",
         "Qwen4ExpForConditionalGeneration",
         "Qwen4ExpMTP",
+        # The production Qwen4-35B checkpoint names the same lane `qwen4_moe`;
+        # its architectures must default exactly as the Qwen4Exp ones do.
+        "Qwen4MoeForCausalLM",
+        "Qwen4MoeForConditionalGeneration",
+        "Qwen4MoeMTP",
         "Step5ForCausalLM",
         "Step5ForConditionalGeneration",
     }
@@ -1679,6 +1684,10 @@ class VllmConfig:
             in (
                 "Qwen4ExpForCausalLM",
                 "Qwen4ExpForConditionalGeneration",
+                # `qwen4_moe` is the same Engram pool: a PLE table under
+                # `peer_group_size`, so the same refusals apply.
+                "Qwen4MoeForCausalLM",
+                "Qwen4MoeForConditionalGeneration",
             )
         ):
             if self.parallel_config.use_ubatching:

@@ -11,11 +11,22 @@ surface and the registry wiring, not a model build.
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
-from vllm.config.engram import model_has_engram_layers
+from vllm.config import CacheConfig, ParallelConfig
+from vllm.config.engram import EngramConfig, model_has_engram_layers
 from vllm.config.speculative import SpeculativeConfig
+from vllm.config.vllm import (
+    DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES,
+    VllmConfig,
+    default_breakable_cudagraph_architectures,
+)
+from vllm.model_executor.models.config import (
+    MODELS_CONFIG_MAP,
+    Qwen4ExpForConditionalGenerationConfig,
+)
 from vllm.model_executor.models.registry import ModelRegistry
 from vllm.transformers_utils.config import _CONFIG_REGISTRY, get_config
 from vllm.transformers_utils.configs.qwen4_moe import (
@@ -208,3 +219,181 @@ def test_mtp_hf_config_override() -> None:
     assert draft.n_predict == 1
     assert draft.hc_mult == 4
     assert "qwen4_moe_mtp" in MODEL_ARCH_CONFIG_CONVERTORS
+
+
+# ---------------------------------------------------------------------------
+# The config/guard tables in `vllm/config/vllm.py` and the per-arch hooks in
+# `vllm/model_executor/models/config.py` key on the *architecture string*, and
+# the same lane answers to two of them: `qwen4_exp` (Flash-Next) and `qwen4_moe`
+# (Qwen4-35B-A3B). A table that lists one and not the other is a silent gap.
+# ---------------------------------------------------------------------------
+
+EXP_MOE_ARCHS = [
+    ("Qwen4ExpForCausalLM", "Qwen4MoeForCausalLM"),
+    ("Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration"),
+    ("Qwen4ExpMTP", "Qwen4MoeMTP"),
+]
+
+
+@pytest.mark.parametrize(("exp_arch", "moe_arch"), EXP_MOE_ARCHS)
+def test_breakable_cudagraph_default_covers_qwen4_moe(
+    exp_arch: str, moe_arch: str
+) -> None:
+    """A `qwen4_moe` body defaults to breakable CUDA graphs like its twin."""
+    assert exp_arch in DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES
+    assert moe_arch in DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES
+    resolved = default_breakable_cudagraph_architectures()
+    assert exp_arch in resolved
+    assert moe_arch in resolved
+
+
+def _engram_pool_config(
+    arch: str,
+    text_config,
+    *,
+    ubatching: bool = False,
+    load_format: str = "auto",
+    weight_transfer: bool = False,
+) -> SimpleNamespace:
+    """The slice of a ``VllmConfig`` `_resolve_and_verify_engram_config` reads."""
+    return SimpleNamespace(
+        model_config=SimpleNamespace(architecture=arch, hf_text_config=text_config),
+        speculative_config=None,
+        engram_config=EngramConfig(
+            peer_group_size=2, peer_group_store="/tmp/qwen4-engram-pool"
+        ),
+        parallel_config=ParallelConfig(
+            enable_dbo=ubatching, ubatch_size=2 if ubatching else 0
+        ),
+        load_config=SimpleNamespace(load_format=load_format),
+        weight_transfer_config=object() if weight_transfer else None,
+    )
+
+
+@pytest.mark.parametrize(
+    "refusal", ["dbo", "sharded-state", "weight-transfer"], ids=str
+)
+@pytest.mark.parametrize(("exp_arch", "moe_arch"), EXP_MOE_ARCHS[:2])
+def test_engram_peer_group_guard_covers_qwen4_moe(
+    exp_arch: str, moe_arch: str, refusal: str, config: Qwen4MoeConfig, monkeypatch
+) -> None:
+    """An Engram pool on a `qwen4_moe` body hits the same three refusals.
+
+    A ``peer_group_size`` pool only exists on CUDA SM89+ (that gate is in
+    ``EngramConfig.verify_parallel_config``), so the platform gates are
+    satisfied here as a real pool body would satisfy them and the arch table
+    under test is the one in ``vllm/config/vllm.py``.
+    """
+    monkeypatch.setattr("vllm.platforms.current_platform.is_cuda", lambda: True)
+    monkeypatch.setattr(
+        "vllm.platforms.current_platform.has_device_capability", lambda *_: True
+    )
+    options = {
+        "dbo": {"ubatching": True},
+        "sharded-state": {"load_format": "sharded_state"},
+        "weight-transfer": {"weight_transfer": True},
+    }[refusal]
+
+    messages = []
+    for arch in (exp_arch, moe_arch):
+        with pytest.raises(ValueError) as excinfo:
+            VllmConfig._resolve_and_verify_engram_config(
+                _engram_pool_config(arch, config.text_config, **options)
+            )
+        messages.append(str(excinfo.value))
+    assert messages[0] == messages[1]
+    assert "Engram pool" in messages[0]
+
+
+def _dflash_spec(
+    *,
+    hidden_size: int = 2048,
+    vocab_size: int = 248320,
+    block_size: int = 8,
+    target_layer_ids: tuple[int, ...] = (3, 7, 11),
+    num_speculative_tokens: int = 3,
+) -> SimpleNamespace:
+    """A DFlash2 drafter resolved against the Qwen4-35B-A3B text config."""
+    draft = SimpleNamespace(
+        architectures=["DFlash2DraftModel"],
+        hidden_size=hidden_size,
+        vocab_size=vocab_size,
+        dflash_config={
+            "block_size": block_size,
+            "target_layer_ids": list(target_layer_ids),
+        },
+    )
+    return SimpleNamespace(
+        method="dflash",
+        draft_model_config=SimpleNamespace(hf_config=draft),
+        num_speculative_tokens=num_speculative_tokens,
+    )
+
+
+def _dispatch_config(arch: str, text_config, spec: SimpleNamespace) -> SimpleNamespace:
+    """The slice of a ``VllmConfig`` `try_verify_and_update_config` reads."""
+    return SimpleNamespace(
+        model_config=SimpleNamespace(
+            architecture=arch,
+            hf_text_config=text_config,
+            config_updated=False,
+            is_hybrid=False,
+            convert_type="generate",
+        ),
+        speculative_config=spec,
+        cache_config=CacheConfig(),
+        parallel_config=ParallelConfig(),
+        load_config=SimpleNamespace(load_format="auto"),
+        weight_transfer_config=None,
+        engram_config=None,
+    )
+
+
+DFLASH2_CASES = {
+    "matching-drafter": (_dflash_spec(), True),
+    "outside-xpu": (_dflash_spec(), False),
+    "hidden-mismatch": (_dflash_spec(hidden_size=1024), True),
+    "vocab-mismatch": (_dflash_spec(vocab_size=151936), True),
+    "layer-out-of-range": (_dflash_spec(target_layer_ids=(99,)), True),
+    "proposals-outside-block": (
+        _dflash_spec(block_size=2, num_speculative_tokens=2),
+        True,
+    ),
+}
+
+
+@pytest.mark.parametrize(("exp_arch", "moe_arch"), EXP_MOE_ARCHS[:2])
+def test_dflash2_verification_reaches_qwen4_moe(
+    exp_arch: str, moe_arch: str, config: Qwen4MoeConfig
+) -> None:
+    """The per-arch dispatch runs the DFlash2 verifier for `qwen4_moe` too.
+
+    ``VllmConfig.try_verify_and_update_config`` keys on
+    ``model_config.architecture``, and that is the checkpoint's own name
+    (``Qwen4MoeForConditionalGeneration``); without its own
+    ``MODELS_CONFIG_MAP`` entry the DFlash2 rules would be skipped silently.
+    """
+    text_config = config.text_config
+    assert (
+        MODELS_CONFIG_MAP[moe_arch]
+        is MODELS_CONFIG_MAP[exp_arch]
+        is Qwen4ExpForConditionalGenerationConfig
+    )
+
+    outcomes: dict[tuple[str, str], str | None] = {}
+    for arch in (exp_arch, moe_arch):
+        for case, (spec, is_xpu) in DFLASH2_CASES.items():
+            with patch("vllm.platforms.current_platform.is_xpu", return_value=is_xpu):
+                try:
+                    VllmConfig.try_verify_and_update_config(
+                        _dispatch_config(arch, text_config, spec)
+                    )
+                except NotImplementedError as exc:
+                    outcomes[arch, case] = str(exc)
+                else:
+                    outcomes[arch, case] = None
+
+    for case in DFLASH2_CASES:
+        assert outcomes[exp_arch, case] == outcomes[moe_arch, case], case
+    assert outcomes[exp_arch, "matching-drafter"] is None
+    assert "DFlash2" in (outcomes[exp_arch, "outside-xpu"] or "")
