@@ -4,12 +4,14 @@
 import itertools
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Literal, overload
+from typing import TYPE_CHECKING, Any, Literal, overload
 
 from vllm.config.cache import PrefixCacheEvictionPolicy
 from vllm.distributed.kv_events import BlockStored, KVCacheEvent
 from vllm.logger import init_logger
+from vllm.utils.hashing import sha256
 from vllm.utils.math_utils import cdiv
+from vllm.v1.core.answer_tail import AnswerTail
 from vllm.v1.core.kv_cache_coordinator import (
     HybridKVCacheCoordinator,
     get_kv_cache_coordinator,
@@ -150,6 +152,9 @@ class KVCacheManager:
         watermark: float = 0.0,
         enable_mamba_shared_prefix_checkpoint: bool = False,
         prefix_cache_eviction_policy: PrefixCacheEvictionPolicy = "lru",
+        enable_mamba_finish_checkpoint: bool = False,
+        enable_answer_tail_offload: bool = False,
+        caching_hash_fn: Callable[[Any], bytes] = sha256,
     ) -> None:
         self.max_model_len = max_model_len
         # When unset, fall back to `max_model_len` so the recycling-aware cap
@@ -201,6 +206,19 @@ class KVCacheManager:
             ]
         # Request ID -> local prefix-cache hit in tokens, kept until it finishes.
         self._prefix_hit_tokens: dict[str, int] = {}
+        self.mamba_finish_checkpoint = enable_mamba_finish_checkpoint
+        self.answer_tail = (
+            AnswerTail(
+                self.coordinator,
+                self.coordinator.block_pool,
+                caching_hash_fn,
+                len(kv_cache_config.kv_cache_groups),
+                tier_candidates=enable_answer_tail_offload,
+            )
+            if enable_mamba_finish_checkpoint
+            else None
+        )
+        self.caching_hash_fn = caching_hash_fn
         self.num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
         self.block_pool = self.coordinator.block_pool
         # Called when an allocation is short; returns True only if it can now proceed.
@@ -432,6 +450,16 @@ class KVCacheManager:
                 request.block_hashes, max_cache_hit_length, request.num_tokens
             )
         )
+        if self.answer_tail is not None:
+            computed_blocks, num_new_computed_tokens, num_uncached = (
+                self.answer_tail.apply_hit(
+                    request,
+                    computed_blocks,
+                    num_new_computed_tokens,
+                    num_uncached,
+                    max_cache_hit_length,
+                )
+            )
 
         # When kv_cache_report_mode is "full", emit BlockStored events
         # for the reused prefix cache blocks so that external consumers
@@ -453,6 +481,24 @@ class KVCacheManager:
 
         blocks = self.create_kv_cache_blocks(computed_blocks)
         return blocks, num_new_computed_tokens, shared_prefix_boundary
+
+    def cache_finished_request(self, request: Request) -> None:
+        """Register the finished request's answer tail. No-op when the feature
+        is off. Must run before the request's blocks are freed."""
+        if self.answer_tail is not None:
+            self.answer_tail.cache_finished(request)
+
+    def should_cache_finished_state(
+        self,
+        request: Request,
+        new_token_ids: list[int],
+        status_before_stop: RequestStatus,
+        output_is_stale: bool,
+    ) -> bool:
+        """Whether this stop also registers the request's answer tail."""
+        return self.answer_tail is not None and AnswerTail.should_cache_finished(
+            request, new_token_ids, status_before_stop, output_is_stale
+        )
 
     def get_computed_blocks_for_connector(
         self, request: Request, max_cache_hit_length: int | None = None

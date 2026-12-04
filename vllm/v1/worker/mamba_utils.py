@@ -434,6 +434,9 @@ def postprocess_mamba_fused_kernel(
     # ReplaySSM-owned transition; canonical convolution state still needs the
     # generic snapshot at the same block boundary.
     SKIP_TEMPORAL_STATE_COPY: tl.constexpr = False,
+    # FINALIZE: save the state after new_num_computed tokens rather than the
+    # block-aligned one (the final state of a finished request).
+    FINALIZE: tl.constexpr = False,
     # TEMPORAL_TILES: when > 1, the temporal copy body is partitioned across
     # TEMPORAL_TILES CTAs along the u64 inner range. Callers must launch a
     # 3D grid (num_reqs, total_states, TEMPORAL_TILES). Default 1 preserves
@@ -480,11 +483,21 @@ def postprocess_mamba_fused_kernel(
         num_tokens_running_state = num_computed + num_scheduled - num_draft
         new_num_computed = num_tokens_running_state + num_accepted - 1
 
-    needs_copy, accept_token_bias, dest_block_idx = mamba_state_copy_boundary(
-        num_tokens_running_state,
-        new_num_computed,
-        block_size,
-    )
+    if FINALIZE:
+        # Save the state after the last computed token to the block holding
+        # that token. A block-aligned state is already saved by the postprocess.
+        aligned_new_computed = (new_num_computed // block_size) * block_size
+        if aligned_new_computed == new_num_computed:
+            return
+        dest_block_idx = aligned_new_computed // block_size
+        needs_copy = new_num_computed >= num_tokens_running_state
+        accept_token_bias = new_num_computed - num_tokens_running_state
+    else:
+        needs_copy, accept_token_bias, dest_block_idx = mamba_state_copy_boundary(
+            num_tokens_running_state,
+            new_num_computed,
+            block_size,
+        )
 
     if not needs_copy:
         return
@@ -1205,9 +1218,11 @@ class MambaSpecDecodeGPUContext:
         state_idx_gpu: torch.Tensor,
         new_num_computed_tokens_gpu: torch.Tensor,
         idx_mapping: torch.Tensor,
+        finalize: bool = False,
     ) -> None:
         """V2 align postprocess: save the running state to the block-aligned
         position after spec-decode acceptance leaves the sequence non-aligned.
+        With ``finalize``, save the state after the last computed token instead.
 
         `num_accepted_tokens_gpu` is updated in place while the kernel reads
         from a snapshot to avoid cross-program races when the accepted position
@@ -1251,5 +1266,6 @@ class MambaSpecDecodeGPUContext:
             HAS_IDX_MAPPING=True,
             PRECOMPUTED_NEW_COMPUTED=True,
             SKIP_TEMPORAL_STATE_COPY=self.replayssm is not None,
+            FINALIZE=finalize,
             TEMPORAL_TILES=_TEMPORAL_TILES,
         )

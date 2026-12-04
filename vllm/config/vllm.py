@@ -2340,6 +2340,7 @@ class VllmConfig:
         self._validate_profiler_config()
         self._validate_batch_sharded_sampling()
         self._validate_adaptive_verification()
+        self._validate_mamba_finish_checkpoint()
 
         # Re-compute compile ranges after platform-specific config updates
         # (e.g., XPU may lower max_num_batched_tokens when MLA is enabled)
@@ -3663,6 +3664,8 @@ class VllmConfig:
 
         if self.lora_config and self.lora_config.enable_tower_connector_lora:
             unsupported.append("multimodal tower and connector LoRA")
+        if self.cache_config.enable_mamba_finish_checkpoint:
+            unsupported.append("mamba finish checkpoint")
 
         return unsupported
 
@@ -3917,6 +3920,13 @@ class VllmConfig:
                 "in this configuration for the following reason(s): "
                 f"{'; '.join(blockers)}."
             )
+
+    def _validate_mamba_finish_checkpoint(self) -> None:
+        # Imported here: answer_tail imports kv_cache_utils, which imports this
+        # module.
+        from vllm.v1.core.answer_tail import validate_mamba_finish_checkpoint
+
+        validate_mamba_finish_checkpoint(self)
 
     def _raise_dbo_thresholds_for_spec_decode(self) -> None:
         """The speculative counterpart of ParallelConfig's DBO threshold check.

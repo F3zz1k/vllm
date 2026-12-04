@@ -89,6 +89,7 @@ class OnlineDerenderer:
         tool_parser: str | None = None,
         reasoning_parser: str | None = None,
         tool_strict_level: str | None = None,
+        tool_call_lossless_args: bool = False,
         default_chat_template_kwargs: dict[str, Any] | None = None,
         reasoning_effort_map: dict[str, str] | None = None,
         log_error_stack: bool = False,
@@ -130,6 +131,7 @@ class OnlineDerenderer:
         self.include_reasoning_tokens_details = bool(reasoning_parser)
 
         self.chat_template = chat_template
+        self.tool_call_lossless_args = tool_call_lossless_args
         self.chat_template_content_format: ChatTemplateContentFormatOption = (
             chat_template_content_format
         )
@@ -613,6 +615,10 @@ class OnlineDerenderer:
             chat_request.tools,
             chat_template_kwargs=chat_template_kwargs,
             model_config=self.model_config,
+            **Parser.lossless_args_kwargs(
+                self.tool_call_lossless_args,
+                chat_request.chat_template or self.chat_template,
+            ),
         )
         if prompt_token_ids is not None:
             parser.set_prompt_token_ids(prompt_token_ids)
@@ -929,6 +935,10 @@ class OnlineDerenderer:
             chat_request.tools,
             chat_template_kwargs=self._resolve_chat_template_kwargs(chat_request),
             model_config=self.model_config,
+            **Parser.lossless_args_kwargs(
+                self.tool_call_lossless_args,
+                chat_request.chat_template or self.chat_template,
+            ),
         )
         processor = ChatStreamProcessor(
             chat_request,
