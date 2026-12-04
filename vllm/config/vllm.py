@@ -135,6 +135,7 @@ DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
         "MuseSparkForConditionalGeneration",
         "Qwen4ExpForCausalLM",
         "Qwen4ExpForConditionalGeneration",
+        "Qwen4MoeForConditionalGeneration",
         "Qwen4ExpMTP",
         # The production Qwen4-35B checkpoint names the same lane `qwen4_moe`;
         # its architectures must default exactly as the Qwen4Exp ones do.
