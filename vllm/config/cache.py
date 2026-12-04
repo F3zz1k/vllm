@@ -325,6 +325,21 @@ class CacheConfig:
     where a sibling request was observed to resume -- instead of only at the
     prompt tail. Off by default; only takes effect with prefix caching enabled
     and a prefix match unit smaller than the Mamba block size."""
+    enable_answer_tail_offload: bool = False
+    """Also keep finished turns' tails in the offloading connector's CPU tier:
+    the write-back band copies a tail's blocks when the GPU is about to reuse
+    them, and a follow-up request repeating the turn restores it from there.
+    Requires `enable_mamba_finish_checkpoint` and the OffloadingConnector."""
+    enable_mamba_finish_checkpoint: bool = False
+    """Keep the Mamba state of a request that finishes on an EOS, stop token or
+    length limit, so that a follow-up request repeating the whole output hits
+    the prefix cache at the end of that output. Off by default. Requires
+    prefix caching, the V2 model runner,
+    a model whose KV cache groups are full attention and Mamba, and a prefix
+    match unit smaller than the Mamba block size. Not supported with pipeline
+    or context parallelism, a KV connector other than the offloading ones, a
+    draft model with Mamba layers, ReplaySSM, multi-module MTP or KV cache
+    events."""
     replayssm_buffer_len: int = Field(default=16, gt=0)
     """ReplaySSM logical history length B for Mamba2. Triton standard decode
     uses B physical rows; FlashInfer and Triton speculative decoding use B+T,
@@ -476,6 +491,8 @@ class CacheConfig:
             # Prefix-caching implementation detail (doesn't affect compiled graph).
             "prefix_match_unit",
             "enable_mamba_shared_prefix_checkpoint",
+            "enable_mamba_finish_checkpoint",
+            "enable_answer_tail_offload",
             "mamba_page_size_padded",
             "skip_page_size_padded",
             "packed_kv_repeats_per_group",

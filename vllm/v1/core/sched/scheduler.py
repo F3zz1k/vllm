@@ -37,6 +37,7 @@ from vllm.multimodal.encoder_budget import MultiModalBudget
 from vllm.multimodal.inputs import MultiModalKwargsItem
 from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.outputs import RequestError
+from vllm.utils.hashing import get_hash_fn_by_name
 from vllm.utils.math_utils import cdiv
 from vllm.v1 import runtime_debug
 from vllm.v1.core.encoder_cache_manager import (
@@ -401,6 +402,13 @@ class Scheduler(SchedulerInterface):
                 self.cache_config.enable_mamba_shared_prefix_checkpoint
             ),
             prefix_cache_eviction_policy=self.cache_config.prefix_cache_eviction_policy,
+            enable_mamba_finish_checkpoint=(
+                self.cache_config.enable_mamba_finish_checkpoint
+            ),
+            enable_answer_tail_offload=self.cache_config.enable_answer_tail_offload,
+            caching_hash_fn=get_hash_fn_by_name(
+                self.cache_config.prefix_caching_hash_algo
+            ),
         )
         # Mamba managers already account for their speculative state blocks.
         num_spec_decode_tokens = (
@@ -2682,6 +2690,10 @@ class Scheduler(SchedulerInterface):
                 finish_reason = request.get_finished_reason()
                 finished = self._handle_stopped_request(request)
                 if finished:
+                    if self.kv_cache_manager.should_cache_finished_state(
+                        request, new_token_ids, status_before_stop, output_is_stale
+                    ):
+                        self.kv_cache_manager.cache_finished_request(request)
                     kv_transfer_params, ec_transfer_params = self._free_request(request)
                     if (
                         prefill_stats is not None

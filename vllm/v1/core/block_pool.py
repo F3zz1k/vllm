@@ -158,6 +158,13 @@ class BlockPool:
             self.blocks
         )
         self.cached_block_hashes_by_block: dict[int, set[BlockHashWithGroupId]] = {}
+        # Lookup-only tail keys of finished requests' final states: never a
+        # block's primary hash, so neither offloaded nor published. Imported
+        # here because answer_tail imports the single-type managers, which import
+        # this module.
+        from vllm.v1.core.answer_tail import AnswerTailRegistry
+
+        self.answer_tail = AnswerTailRegistry()
 
         # To represent a placeholder block with block_id=0.
         # The ref_cnt of null_block is not maintained, needs special care to
@@ -172,6 +179,14 @@ class BlockPool:
         # Callbacks for blocks released with ``unpin_blocks`` whose contents
         # are still being read until the pool reuses them.
         self._reuse_watchers: dict[int, Callable[[KVCacheBlock], None]] = {}
+        # Optional hooks for a KV offloading connector (the write-back band):
+        # ``evict_listener`` sees each hashed block get_new_blocks reuses,
+        # before its hash is dropped; ``revive_listener`` each free hashed
+        # block a prefix hit takes back. ``num_popped`` counts blocks handed
+        # out, so a listener can measure the reuse rate.
+        self.evict_listener: Callable[[KVCacheBlock], None] | None = None
+        self.revive_listener: Callable[[KVCacheBlock], None] | None = None
+        self.num_popped = 0
 
         # A shrink in progress (`begin_shrink`): blocks with ids from
         # `retire_from` on are handed out no more and retire as they free.
@@ -622,12 +637,17 @@ class BlockPool:
         self,
         block: KVCacheBlock,
     ) -> list[BlockHashWithGroupId]:
-        # A block only has secondary hashes alongside a primary one.
-        if block.block_hash is None:
+        # A block only has secondary hashes alongside a primary one; an answer
+        # tail alias can sit on a block without a primary hash.
+        block_hashes: list[BlockHashWithGroupId] = []
+        if block.block_hash is not None:
+            block_hashes.append(block.block_hash)
+            block_hashes.extend(
+                self.cached_block_hashes_by_block.pop(block.block_id, ())
+            )
+        block_hashes.extend(self.answer_tail.forget(block))
+        if not block_hashes:
             return []
-
-        block_hashes = [block.block_hash]
-        block_hashes.extend(self.cached_block_hashes_by_block.pop(block.block_id, ()))
 
         removed_hashes: list[BlockHashWithGroupId] = []
         for block_hash in block_hashes:
@@ -717,6 +737,11 @@ class BlockPool:
             # A soft shrink gives its free fenced blocks out only when no
             # other block is free.
             ret.extend(self._take_steered(num_blocks - num_queued))
+        self.num_popped += num_blocks
+        if self.evict_listener is not None:
+            for block in ret:
+                if block.block_hash is not None:
+                    self.evict_listener(block)
 
         if self._reuse_watchers:
             self._notify_reuse(ret)
@@ -810,6 +835,8 @@ class BlockPool:
             # candidate), so remove it.
             if block.ref_cnt == 0 and (self._steered.pop(block.block_id, None) is None):
                 self.free_block_queue.remove(block)
+                if self.revive_listener is not None and block.block_hash is not None:
+                    self.revive_listener(block)
             block.ref_cnt += 1
             if self.metrics_collector:
                 self.metrics_collector.on_block_accessed(block)
@@ -861,7 +888,11 @@ class BlockPool:
                 continue
             block.ref_cnt -= 1
             if block.ref_cnt == 0:
-                if block.block_hash is None or not self.enable_caching or evict_first:
+                if (
+                    not self.enable_caching
+                    or evict_first
+                    or (block.block_hash is None and not self.answer_tail.has(block))
+                ):
                     # LIFO reuse of non-cached blocks for better GPU locality,
                     # and of cached ones when asked to evict them first.
                     blocks_to_evict_first.append(block)
@@ -925,6 +956,7 @@ class BlockPool:
         # new map created after the startup gc.freeze() would not be frozen.
         self.cached_block_hash_to_block.clear()
         self.cached_block_hashes_by_block.clear()
+        self.answer_tail.clear()
         if self._reuse_watchers:
             self._notify_reuse(
                 [self.blocks[block_id] for block_id in list(self._reuse_watchers)]
