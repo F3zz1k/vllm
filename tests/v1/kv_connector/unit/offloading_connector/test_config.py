@@ -21,6 +21,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
     SchedulerOffloadConfig,
 )
 from vllm.platforms import current_platform
+from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.kv_cache_planning import kv_cache_groups_tp_replicas
 from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -277,6 +278,17 @@ def _multi_layer_group(layer_names: list[str], spec_kind: str) -> KVCacheGroup:
             dict(zip(layer_names, (_mla_spec(), _mla_spec(head_size=128))))
         )
     return _mamba_group(layer_names)
+
+
+def _gdn_spec() -> MambaSpec:
+    # Gated delta net at tp=1: (state_len, [Q | K | V]) conv rows, then
+    # (value heads, v_dim, k_dim)
+    return MambaSpec(
+        block_size=16,
+        shapes=((3, 32), (4, 4, 4)),
+        dtypes=(torch.float16, torch.float32),
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
 
 
 def _make_mamba_hybrid_kv_cache_config() -> KVCacheConfig:
@@ -642,6 +654,7 @@ def test_dcp_scales_attention_but_not_mamba_group_blocks():
         32,
         16,
     )
+    assert tuple(g.holds_state for g in offloading_config.groups) == (False, True)
     scheduler_config = SchedulerOffloadConfig.from_spec(
         MockOffloadingSpec(offloading_config),
         config,
@@ -712,6 +725,11 @@ def test_dcp_scales_uniform_type_group_alongside_mamba(spec_kind, expected):
     assert tuple(group.tokens_per_block for group in offloading_config.groups) == (
         expected,
         16,
+    )
+    # A uniform wrapper is unwrapped to tell whether it holds recurrent state.
+    assert tuple(g.holds_state for g in offloading_config.groups) == (
+        spec_kind == "mamba",
+        True,
     )
 
 
@@ -1190,6 +1208,9 @@ def test_parallelism_agnostic_excluded(kv_cache_groups: list[KVCacheGroup]):
             list(_make_mamba_hybrid_kv_cache_config().kv_cache_groups),
             False,
             id="mamba-hybrid",
+        ),
+        pytest.param(
+            _groups(_full_attention_spec(), _gdn_spec()), True, id="gdn-hybrid"
         ),
         pytest.param(
             [_uniform_group(_mla_spec(head_size=576), _mla_spec(head_size=128))],
