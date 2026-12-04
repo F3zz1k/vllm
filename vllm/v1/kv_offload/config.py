@@ -67,6 +67,13 @@ class OffloadingGroupConfig:
     # True for Mamba groups, whose blocks each hold one state snapshot.
     is_mamba: bool = False
 
+    @property
+    def holds_state(self) -> bool:
+        """Whether the group holds recurrent state (Mamba, gated delta net,
+        short conv): a prefix restores only up to a block whose state was
+        offloaded too."""
+        return self.is_mamba
+
 
 @dataclass(frozen=True, slots=True)
 class OffloadingModelConfig:

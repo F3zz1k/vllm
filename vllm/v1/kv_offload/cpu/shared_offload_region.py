@@ -150,6 +150,10 @@ class SharedOffloadRegion:
 
     `private=True` declares that no peer maps this file: it takes no barrier
     and the path is unlinked as soon as this worker has mapped it.
+
+    `external_path` maps a region another process owns (the shared KV pool
+    server): the file must already exist at full size, already pre-faulted,
+    and it is never created, populated or unlinked here.
     """
 
     BLOCK_SIZE_ALIGNMENT: int = mmap.PAGESIZE
@@ -169,6 +173,7 @@ class SharedOffloadRegion:
         private: bool = False,
         populate: bool = True,
         mmap_path: str | None = None,
+        external_path: str | None = None,
     ) -> None:
         assert not private or (barrier is None and populate_shard is None)
         self.page_size = mmap.PAGESIZE
@@ -178,6 +183,12 @@ class SharedOffloadRegion:
         self._row_stride = kv_bytes_per_chunk
         self.total_size_bytes = self.num_chunks * self._row_stride
         self.cpu_page_size = cpu_page_size
+        # Mapped from a file another process owns and other engines share.
+        self.external = external_path is not None
+
+        if external_path is not None:
+            self._init_external(external_path, rank, cpu_page_size)
+            return
 
         self.mmap_path = mmap_path or os.path.join(
             SHM_PATH, f"vllm_offload_{engine_id}.mmap"
@@ -407,6 +418,46 @@ class SharedOffloadRegion:
             aligned = start - start % self.page_size
             end = round_up(start + self.cpu_page_size, self.page_size)
             yield aligned, end - aligned
+
+    def _init_external(self, path: str, rank: int | None, cpu_page_size: int) -> None:
+        """Map the shared KV pool server's arena; fail closed if it is absent
+        or short (never create, populate or unlink it)."""
+        self.mmap_path = path
+        self._segments = [(path, 0, self.total_size_bytes)]
+        self._creator = False
+        self.rank = rank
+        if rank is not None:
+            self._worker_offset = rank * cpu_page_size
+            self._worker_area_end = (rank + 1) * cpu_page_size
+        self.fd = os.open(path, os.O_RDWR)
+        try:
+            size = os.fstat(self.fd).st_size
+            if size < self.total_size_bytes:
+                raise RuntimeError(
+                    f"External offload region {path} has {size} bytes, "
+                    f"expected {self.total_size_bytes}"
+                )
+            self.mmap_obj = mmap.mmap(
+                self.fd,
+                self.total_size_bytes,
+                flags=mmap.MAP_SHARED,
+                prot=mmap.PROT_READ | mmap.PROT_WRITE,
+            )
+        except Exception:
+            os.close(self.fd)
+            self.fd = None
+            raise
+        exclude_from_core_dump(self.mmap_obj)
+        logger.info(
+            "Mapped external offload region %s (%.2f GB)",
+            path,
+            self.total_size_bytes / 1e9,
+        )
+        self._base = torch.frombuffer(memoryview(self.mmap_obj), dtype=torch.int8)
+        self._views = []
+        self._canonical_offset = 0
+        self.is_pinned = False
+        self.pinned_addresses = []
 
     @property
     def base_tensor(self) -> torch.Tensor:

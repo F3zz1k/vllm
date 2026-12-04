@@ -4,6 +4,10 @@
 
 from typing import TYPE_CHECKING
 
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
+    mamba_state_runs,
+    short_conv_state_runs,
+)
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.core.kv_cache_planning import kv_cache_groups_tp_replicas
 from vllm.v1.core.kv_cache_utils import (
@@ -13,6 +17,7 @@ from vllm.v1.core.kv_cache_utils import (
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
+    CircularBufferManager,
     FullAttentionManager,
     SlidingWindowManager,
 )
@@ -20,6 +25,7 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheGroupRole,
     KVCacheSpec,
+    MambaSpec,
     MLAAttentionSpec,
 )
 from vllm.v1.kv_offload.config import (
@@ -42,6 +48,24 @@ def get_offloading_group_ids(kv_cache_config: "KVCacheConfig") -> tuple[int, ...
         group_id
         for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
         if group.role is KVCacheGroupRole.HISPARSE_INDEXER
+    )
+
+
+def get_tail_only_group_ids(
+    vllm_config: "VllmConfig", kv_cache_config: "KVCacheConfig"
+) -> tuple[int, ...]:
+    """Groups transferred only as part of an answer tail: a circular buffer
+    (the QSA ring) is not prefix cacheable, so it has no chunk keys, but a tail
+    resumed without it reads a wrong ring. The worker registers them after the
+    offloading groups, so existing row offsets are unchanged."""
+    if not getattr(vllm_config.cache_config, "enable_answer_tail_offload", False):
+        return ()
+    offloading = get_offloading_group_ids(kv_cache_config)
+    return tuple(
+        group_id
+        for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
+        if group_id not in offloading
+        and issubclass(group.manager_cls, CircularBufferManager)
     )
 
 
@@ -207,6 +231,11 @@ def build_offloading_config(
 
         def spec_certifiable(group: "KVCacheGroup", spec: KVCacheSpec) -> bool:
             """Conservative static mirror of _layer_mapping's per-layer checks."""
+            if isinstance(spec, MambaSpec):
+                return (
+                    mamba_state_runs(spec, tp_size, 0) is not None
+                    or short_conv_state_runs(spec, tp_size, 0) is not None
+                )
             if not isinstance(spec, AttentionSpec):
                 return False
             if spec.kv_quant_mode.is_per_token_head:

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import ctypes
 import functools
+import os
 import threading
 import time
 from collections import deque
@@ -30,6 +31,14 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.cpu.host_register import host_register, host_unregister
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
+from vllm.v1.kv_offload.cpu.staged_copy import (
+    CHECK_BOUNDS,
+    COPY_THREAD,
+    STAGED_COPY,
+    StagedCopies,
+    check_descriptor_bounds,
+    staged_plans,
+)
 from vllm.v1.kv_offload.cpu.swap_blocks_triton import (
     THRESHOLD_BYTES,
     swap_blocks_batch,
@@ -89,6 +98,11 @@ class Transfer:
     batch_dst: torch.Tensor
     batch_sizes: torch.Tensor
     failed: bool = False
+    # Set by the copy thread once it has run the transfer's copy closure; None
+    # when the transfer was submitted on the calling thread.
+    submitted: threading.Event | None = None
+    # A settled store (see DevicePointers.settled): its own copy lane
+    settled: bool = False
 
 
 def compute_sub_block_ptrs(
@@ -210,8 +224,34 @@ def _canonical_block_sizes(
 
 # Bound registration size to avoid driver limits on large host allocations.
 MAX_HOST_REGISTER_CHUNK_BYTES = 64 * 1024**3
+
 # Amortize per-call overhead with the bytes not registered in each row.
 MIN_HOST_REGISTER_SAVED_BYTES = 3 * 1024**2
+
+# Debug (2026-10-31): VLLM_KV_OFFLOAD_REGISTER=0 leaves the offload region
+# unregistered with the device, so copies go through the driver's own staging;
+# it tells a registration fault (copy engine CAT errors) from any other.
+REGISTER_REGION = os.environ.get("VLLM_KV_OFFLOAD_REGISTER", "1") == "1"
+
+# Rows per registration call for a region shared by several engines (the
+# shared KV pool arena). 1 (the default) registers one row per call; N > 1
+# registers N rows per call; 0 registers the whole region (in chunks of at most
+# MAX_HOST_REGISTER_CHUNK_BYTES). On XPU, registering a multi-GiB shared region
+# in one call made the copy engine fault intermittently (CAT errors) once
+# several engines shared it (2026-10-31).
+REGISTER_ROWS = int(os.environ.get("VLLM_KV_OFFLOAD_REGISTER_ROWS", "1"))
+
+
+def _pin_args(region: SharedOffloadRegion, canonical_layout: bool) -> dict:
+    """pin_mmap_region arguments: an external region (the shared KV pool
+    arena) registers whole, REGISTER_ROWS rows per call."""
+    if not getattr(region, "external", False):
+        return {"worker_slot_only": not canonical_layout}
+    rows = REGISTER_ROWS
+    return {
+        "worker_slot_only": False,
+        "max_chunk_bytes": rows * region._row_stride if rows > 0 else None,
+    }
 
 
 def pin_mmap_region(
@@ -311,11 +351,13 @@ def _new_descriptor_buffers(
     )
 
 
-class SingleDirectionOffloadingHandler:
+class SingleDirectionOffloadingHandler(StagedCopies):
     """Handles transfers for a single direction, either CPU->GPU or GPU->CPU.
     Transfers are guaranteed to be executed in order of their submission.
     Each transfer uses a unique CUDA stream, and its stream will start
     executing only after the streams of previous transfers have finished.
+    Settled stores (DevicePointers.settled) form a second lane, ordered
+    among themselves only.
     """
 
     def __init__(
@@ -383,6 +425,21 @@ class SingleDirectionOffloadingHandler:
         self._event_pool: list[torch.Event] = []
         # list of pinned descriptor buffer sets available for re-use
         self._buffer_pool: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+
+        # B70 copy lanes and staged copies (staged_copy.py)
+        self._init_staged()
+        self._staged_refs = (
+            staged_plans(layer_refs_per_group, canonical_layout, gpu_to_cpu)
+            if STAGED_COPY
+            and COPY_THREAD
+            and blocks_per_chunk == 1
+            and current_platform.is_xpu()
+            else None
+        )
+        # The worker's own copy list (copy_list.py) and this handler's lane on
+        # it, set by CPUOffloadingWorker.
+        self._copy_list = None
+        self._copy_lane = "store" if gpu_to_cpu else "load"
 
     def _estimate_max_copy_ops(self, group_sizes: Sequence[int]) -> int:
         """Upper bound on the number of copy descriptors for a transfer.
@@ -533,6 +590,13 @@ class SingleDirectionOffloadingHandler:
             all_sizes[op_idx:end_idx].reshape(num_active_blocks, plan.num_frags)[:] = (
                 plan.frag_sizes
             )
+            if CHECK_BOUNDS:
+                check_descriptor_bounds(
+                    (all_dst_u64 if self.gpu_to_cpu else all_src_u64)[op_idx:end_idx],
+                    all_sizes[op_idx:end_idx],
+                    self.cpu_tensors[t_idx],
+                    f"group {g_idx} tensor {t_idx}",
+                )
             num_bytes += num_active_blocks * plan.total_bytes
             op_idx = end_idx
         return op_idx, num_bytes
@@ -567,6 +631,12 @@ class SingleDirectionOffloadingHandler:
         cpu_blocks = cpu_spec.block_ids
         assert cpu_blocks.ndim == 1
         num_cpu_blocks = len(cpu_blocks)
+        # A settled store's source blocks see no in-flight or later forward
+        # write: its copy needs no compute-stream wait and runs on its own lane.
+        settled = bool(self.gpu_to_cpu and device_ptrs.settled)
+
+        if self._staged_refs is not None:
+            return self._transfer_staged(job_id, device_ptrs, cpu_blocks, settled)
 
         num_copy_ops = self._estimate_max_copy_ops(device_ptrs.group_block_counts)
 
@@ -616,6 +686,79 @@ class SingleDirectionOffloadingHandler:
         dst = dst[:op_idx]
         sizes = sizes[:op_idx]
 
+        stream, start_event, end_event = self._stream_and_events()
+
+        # Stores must wait for the model to finish writing the KV they read.
+        # Loads must wait for pending writes (including zeroing) to their
+        # destination blocks: the scheduler leaves a block unzeroed only in
+        # the step that allocates it for the load and cannot retract zeroing
+        # shipped in an earlier step for a since-reallocated block; with async
+        # scheduling nothing else orders that zeroing against this copy.
+        # A settled store needs neither (see DevicePointers.settled).
+        # With the copy thread, the waits for compute and for the previous
+        # transfer are made on the host, never enqueued: the copy engine runs
+        # the commands of every stream in one order, so a copy queued behind a
+        # device-side wait for compute holds back every other stream's copies
+        # until that compute ends (measured: an independent D2H finished with
+        # the matmul it did not depend on).
+        compute_event = None
+        if not settled:
+            if COPY_THREAD:
+                compute_event = torch.Event()
+                compute_event.record(current_platform.current_stream())
+            else:
+                stream.wait_stream(current_platform.current_stream())
+        # assure job will start only after the previous one of its lane completes
+        last_event = next(
+            (t.end_event for t in reversed(self._transfers) if t.settled is settled),
+            None,
+        )
+        # CPU->GPU reads from host memory, which is never written
+        # by a concurrent GPU stream, so CU_MEMCPY_SRC_ACCESS_ORDER_ANY is
+        # safe and lets the driver pipeline source reads. GPU->CPU reads
+        # from the live GPU KV cache, which the compute stream keeps
+        # writing; we must keep STREAM ordering so source reads are gated
+        # by the transfer stream's wait_stream(compute) barrier.
+        is_src_access_order_any = not self.gpu_to_cpu
+        transfer = Transfer(
+            job_id=job_id,
+            stream=stream,
+            start_event=start_event,
+            end_event=end_event,
+            num_bytes=num_transfer_bytes,
+            batch_src=batch_src,
+            batch_dst=batch_dst,
+            batch_sizes=batch_sizes,
+            settled=settled,
+        )
+
+        def copy() -> None:
+            try:
+                if compute_event is not None:
+                    compute_event.synchronize()
+                if last_event is not None:
+                    if COPY_THREAD:
+                        last_event.synchronize()
+                    else:
+                        stream.wait_event(last_event)
+                with current_platform.stream(stream):
+                    start_event.record(stream)
+                    if op_idx > 0:
+                        self._swap_blocks_batch(
+                            src,
+                            dst,
+                            sizes,
+                            is_src_access_order_any=is_src_access_order_any,
+                        )
+                    end_event.record(stream)
+            except RuntimeError:
+                self._copy_failed(transfer)
+
+        self._submit(transfer, copy)
+        # success
+        return True
+
+    def _stream_and_events(self) -> tuple[torch.cuda.Stream, torch.Event, torch.Event]:
         stream = (
             self._stream_pool.pop() if self._stream_pool else current_platform.Stream()
         )
@@ -629,104 +772,143 @@ class SingleDirectionOffloadingHandler:
             if self._event_pool
             else torch.Event(enable_timing=True)
         )
+        return stream, start_event, end_event
 
-        # Stores must wait for the model to finish writing the KV they read.
-        # Loads must wait for pending writes (including zeroing) to their
-        # destination blocks: the scheduler leaves a block unzeroed only in
-        # the step that allocates it for the load and cannot retract zeroing
-        # shipped in an earlier step for a since-reallocated block; with async
-        # scheduling nothing else orders that zeroing against this copy.
-        stream.wait_stream(current_platform.current_stream())
-        if self._transfers:
-            last_transfer: Transfer = self._transfers[-1]
-            last_event = last_transfer.end_event
-            # assure job will start only after the previous one completes
-            stream.wait_event(last_event)
-        # CPU->GPU reads from host memory, which is never written
-        # by a concurrent GPU stream, so CU_MEMCPY_SRC_ACCESS_ORDER_ANY is
-        # safe and lets the driver pipeline source reads. GPU->CPU reads
-        # from the live GPU KV cache, which the compute stream keeps
-        # writing; we must keep STREAM ordering so source reads are gated
-        # by the transfer stream's wait_stream(compute) barrier.
-        is_src_access_order_any = not self.gpu_to_cpu
-        try:
-            with current_platform.stream(stream):
-                start_event.record(stream)
-                if op_idx > 0:
-                    self._swap_blocks_batch(
-                        src,
-                        dst,
-                        sizes,
-                        is_src_access_order_any=is_src_access_order_any,
-                    )
-                end_event.record(stream)
-        except RuntimeError:
-            _clear_pending_device_error()
-            logger.exception(
-                "KV offload %s transfer failed for job %d",
-                "GPU->CPU" if self.gpu_to_cpu else "CPU->GPU",
-                job_id,
-            )
-            end_event.record(stream)
-            self._transfer_events[job_id] = end_event
-            self._transfers.append(
-                Transfer(
-                    job_id=job_id,
-                    stream=stream,
-                    start_event=start_event,
-                    end_event=end_event,
-                    num_bytes=0,
-                    batch_src=batch_src,
-                    batch_dst=batch_dst,
-                    batch_sizes=batch_sizes,
-                    failed=True,
-                )
-            )
-            return True
-
-        self._transfer_events[job_id] = end_event
-        self._transfers.append(
-            Transfer(
-                job_id=job_id,
-                stream=stream,
-                start_event=start_event,
-                end_event=end_event,
-                num_bytes=num_transfer_bytes,
-                batch_src=batch_src,
-                batch_dst=batch_dst,
-                batch_sizes=batch_sizes,
-            )
+    def _copy_failed(self, transfer: Transfer) -> None:
+        """A transfer's copies raised: report the job failed (on the copy
+        thread or the caller, whichever ran them)."""
+        _clear_pending_device_error()
+        logger.exception(
+            "KV offload %s transfer failed for job %d",
+            "GPU->CPU" if self.gpu_to_cpu else "CPU->GPU",
+            transfer.job_id,
         )
+        transfer.end_event.record(transfer.stream)
+        transfer.num_bytes = 0
+        transfer.failed = True
 
-        # success
+    def _submit(self, transfer: Transfer, copy: Callable[[], None]) -> None:
+        """Queue the transfer and run its copy closure: on its lane's copy
+        thread with COPY_THREAD (staged transfers always), else here."""
+        self._transfer_events[transfer.job_id] = transfer.end_event
+        self._transfers.append(transfer)
+        if COPY_THREAD or self._staged_refs is not None:
+            transfer.submitted = self._lane_thread(
+                transfer.settled, transfer.stream
+            ).submit(copy)
+        else:
+            copy()
+
+    def _transfer_staged(
+        self,
+        job_id: int,
+        device_ptrs: DevicePointers,
+        cpu_blocks: np.ndarray,
+        settled: bool,
+    ) -> bool:
+        """One DMA per page through pinned slots (staged_copy.py), on the
+        lane's copy thread, through the copy list when the worker has one."""
+        items = self._staged_items(device_ptrs, cpu_blocks)
+        num_transfer_bytes = sum(plan.total_bytes * len(p) for plan, p, _ in items)
+        stream, start_event, end_event = self._stream_and_events()
+        # Host-side waits only (see transfer_async). The lane's copy thread runs
+        # jobs in order and waits for each staged batch it reuses, so no
+        # chaining to the previous transfer is needed.
+        compute_event = None
+        if not settled:
+            compute_event = torch.Event()
+            compute_event.record(current_platform.current_stream())
+        empty = torch.empty(0, dtype=torch.int64)
+        transfer = Transfer(
+            job_id=job_id,
+            stream=stream,
+            start_event=start_event,
+            end_event=end_event,
+            num_bytes=num_transfer_bytes,
+            batch_src=empty,
+            batch_dst=empty,
+            batch_sizes=empty,
+            settled=settled,
+        )
+        lane = "band" if settled else self._copy_lane
+
+        def copy() -> None:
+            try:
+                if compute_event is not None:
+                    compute_event.synchronize()
+                with current_platform.stream(stream):
+                    start_event.record(stream)
+                    if items:
+                        copies = self._copy_list
+                        if copies is not None and not copies.failed:
+                            try:
+                                copies.run(lane, device_ptrs, cpu_blocks)
+                            except Exception:
+                                # Through torch from now on: slower, never wrong.
+                                logger.exception(
+                                    "KV offload copy list failed; copying through torch"
+                                )
+                                copies.failed = True
+                                self._staged_run(items, stream, settled)
+                        else:
+                            self._staged_run(items, stream, settled)
+                    end_event.record(stream)
+            except RuntimeError:
+                self._copy_failed(transfer)
+
+        self._submit(transfer, copy)
+        return True
+
+    def _submitted(self, transfer: Transfer, wait: bool = False) -> bool:
+        """Whether the transfer's copy closure has run (waiting for it when
+        asked); raises when a copy thread died."""
+        if transfer.submitted is None:
+            return True
+        if wait:
+            transfer.submitted.wait()
+        elif not transfer.submitted.is_set():
+            return False
+        error = self._lane_error()
+        if error is not None:
+            raise RuntimeError("KV offload copy thread failed") from error
         return True
 
     def get_finished(self) -> list[TransferResult]:
         results: list[TransferResult] = []
-        while self._transfers:
-            transfer = self._transfers[0]
-            try:
-                if not transfer.end_event.query():
-                    break
-                transfer_time = (
-                    None
-                    if transfer.failed
-                    # elapsed_time is in milliseconds
-                    else transfer.start_event.elapsed_time(transfer.end_event) * 1e-3
-                )
-            except RuntimeError:
-                logger.exception(
-                    "KV offload %s transfer failed for job %d while polling "
-                    "for completion",
-                    "GPU->CPU" if self.gpu_to_cpu else "CPU->GPU",
-                    transfer.job_id,
-                )
-                self._transfers.popleft()
-                self._transfer_events.pop(transfer.job_id, None)
-                results.append(TransferResult(job_id=transfer.job_id, success=False))
-                continue
-
-            self._transfers.popleft()
+        # Each lane completes in order; the settled lane may finish before
+        # earlier ordered stores, so every lane's head is checked.
+        done: list[tuple[Transfer, float | None]] = []
+        for lane in (False, True):
+            for transfer in self._transfers:
+                if (transfer.settled is True) != lane:
+                    continue
+                try:
+                    if not (
+                        self._submitted(transfer) and transfer.end_event.query()
+                    ):
+                        break
+                    transfer_time = (
+                        None
+                        if transfer.failed
+                        # elapsed_time is in milliseconds
+                        else transfer.start_event.elapsed_time(transfer.end_event)
+                        * 1e-3
+                    )
+                except RuntimeError:
+                    logger.exception(
+                        "KV offload %s transfer failed for job %d while polling "
+                        "for completion",
+                        "GPU->CPU" if self.gpu_to_cpu else "CPU->GPU",
+                        transfer.job_id,
+                    )
+                    transfer.failed = True
+                    transfer_time = None
+                done.append((transfer, transfer_time))
+        if not done:
+            return results
+        finished = {id(t) for t, _ in done}
+        self._transfers = deque(t for t in self._transfers if id(t) not in finished)
+        for transfer, transfer_time in done:
             self._transfer_events.pop(transfer.job_id, None)
             if transfer.failed:
                 results.append(TransferResult(job_id=transfer.job_id, success=False))
@@ -741,18 +923,26 @@ class SingleDirectionOffloadingHandler:
                 )
             )
             self._stream_pool.append(transfer.stream)
-            self._event_pool.append(transfer.end_event)
-            self._event_pool.append(transfer.start_event)
-            self._buffer_pool.append(
-                (transfer.batch_src, transfer.batch_dst, transfer.batch_sizes)
-            )
+            if not COPY_THREAD and transfer.submitted is None:
+                # a queued copy closure may still wait on a finished transfer's
+                # end event, so pooled events are only safe without the thread
+                self._event_pool.append(transfer.end_event)
+                self._event_pool.append(transfer.start_event)
+            if transfer.batch_src.numel():
+                self._buffer_pool.append(
+                    (transfer.batch_src, transfer.batch_dst, transfer.batch_sizes)
+                )
         return results
 
     def wait(self, job_ids: set[int]):
+        by_id = {t.job_id: t for t in self._transfers}
         for job_id in job_ids:
             event = self._transfer_events.get(job_id)
             if event is not None:
                 try:
+                    transfer = by_id.get(job_id)
+                    if transfer is not None:
+                        self._submitted(transfer, wait=True)
                     event.synchronize()
                 except RuntimeError:
                     logger.exception(
@@ -767,6 +957,7 @@ class SingleDirectionOffloadingHandler:
         while self._transfers:
             transfer = self._transfers[0]
             try:
+                self._submitted(transfer, wait=True)
                 transfer.end_event.synchronize()
             except Exception as e:
                 logger.exception(
@@ -779,6 +970,8 @@ class SingleDirectionOffloadingHandler:
                 break
             self._transfers.popleft()
 
+        self._stop_lane_threads()
+        self._copy_list = None
         self._transfer_events.clear()
         self._stream_pool.clear()
         self._event_pool.clear()
@@ -850,8 +1043,20 @@ class CPUOffloadingWorker(OffloadingWorker):
         else:
             self._ready.set()
         logger.info("Allocating %d CPU tensors...", len(kv_caches.tensors))
-        if mmap_region is not None and pin_memory and not self._defer_host_setup:
-            pin_mmap_region(mmap_region, worker_slot_only=not canonical_layout)
+        if (
+            mmap_region is not None
+            and pin_memory
+            and not self._defer_host_setup
+            and REGISTER_REGION
+        ):
+            t_pin = time.monotonic()
+            pin_mmap_region(mmap_region, **_pin_args(mmap_region, canonical_layout))
+            logger.info(
+                "Registered CPU offload region (external %s): %s in %.2f s",
+                getattr(mmap_region, "external", False),
+                mmap_region.is_pinned,
+                time.monotonic() - t_pin,
+            )
         # A deferred region is pinned before is_ready(), or never used.
         host_memory_is_pinned = pin_memory and (
             mmap_region is None or mmap_region.is_pinned or self._defer_host_setup
@@ -905,6 +1110,37 @@ class CPUOffloadingWorker(OffloadingWorker):
         self._load_handler = make_handler(gpu_to_cpu=False)
         # Own stream, so expedited loads do not queue behind regular loads.
         self._expedited_load_handler = make_handler(gpu_to_cpu=False)
+        self._expedited_load_handler._copy_lane = "expedited"
+        self._open_copy_list(kv_caches, cpu_tensors)
+
+    def _open_copy_list(
+        self, kv_caches: CanonicalKVCaches, cpu_tensors: list[torch.Tensor]
+    ) -> None:
+        """Staged copies on a Level Zero copy list of our own
+        (VLLM_KV_OFFLOAD_COPY_LIST=1, copy_list.py); torch copies otherwise."""
+        from vllm.v1.kv_offload.cpu import copy_list
+
+        handlers = (
+            self._store_handler,
+            self._load_handler,
+            self._expedited_load_handler,
+        )
+        if not copy_list.ENABLED or any(h._staged_refs is None for h in handlers):
+            return
+        try:
+            copies = copy_list.CopyList(
+                kv_caches.tensors[0].tensor.data_ptr(),
+                cpu_tensors,
+                {
+                    True: self._store_handler._staged_refs,
+                    False: self._load_handler._staged_refs,
+                },
+            )
+        except Exception:
+            logger.exception("KV offload copy list did not open; copying through torch")
+            return
+        for handler in handlers:
+            handler._copy_list = copies
 
     def start_deferred_setup(self) -> None:
         if self._defer_host_setup and self._setup_thread is None:

@@ -56,6 +56,7 @@ class _ConnectorMetricName:
     RETENTION_STATES = "vllm:kv_offload_retention_states"
     RETENTION_FINISHED_REQUESTS = "vllm:kv_offload_retention_finished_requests"
     RETENTION_RESTORED_CHUNKS = "vllm:kv_offload_retention_restored_chunks"
+    WRITE_BACK_EVENTS = "vllm:kv_offload_write_back_events"
 
 
 # Label of RETENTION_FINISHED_REQUESTS: how much of its prompt-boundary
@@ -174,6 +175,14 @@ def get_connector_metric_definitions() -> dict[str, OffloadingMetricMetadata]:
                 "because they were evicted from the offload tier while the "
                 "request ran (retain_running_prefixes)."
             ),
+        ),
+        _ConnectorMetricName.WRITE_BACK_EVENTS: OffloadingCounterMetadata(
+            documentation=(
+                "Write-back band events (VLLM_KV_WRITE_BACK=1) by kind: runs "
+                "pinned, offered, refused, blocks copied, blocks the GPU reused "
+                "before they were copied (evict_uncopied), and so on."
+            ),
+            labelnames=("event",),
         ),
     }
 

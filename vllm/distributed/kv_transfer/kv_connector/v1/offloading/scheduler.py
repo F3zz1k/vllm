@@ -35,8 +35,13 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers import (
     OnComputeStoreHandler,
-    OnHandoffStoreHandler,
     StoreTriggerHandler,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.write_back_band import (
+    HandoffBandStoreHandler,
+    WriteBackBand,
+    lookup_batch,
+    lookup_results,
 )
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_down
@@ -188,11 +193,16 @@ class _StoreJobSink:
     def prepare_store(
         self, keys: Collection[OffloadKey], req_context: ReqContext
     ) -> PrepareStoreOutput | None:
+        if self._trigger is StoreTrigger.ON_COMPUTE:
+            gated = self._scheduler._gate_compute_store(req_context)
+            if gated is not None:
+                return gated
         output = self._scheduler.manager.prepare_store(
             keys, req_context, trigger=self._trigger
         )
         if output is None:
             self.record_allocation_failure()
+        self._scheduler._note_evicted(output)
         return output
 
     def record_allocation_failure(self) -> None:
@@ -222,7 +232,7 @@ class _StoreJobSink:
         )
 
 
-class OffloadingConnectorScheduler:
+class OffloadingConnectorScheduler(WriteBackBand):
     """Implementation of Scheduler side methods"""
 
     _offloading_enabled = True
@@ -338,12 +348,16 @@ class OffloadingConnectorScheduler:
 
         handler_classes: list[type[StoreTriggerHandler]] = []
         if self.config.supports_handoff:
-            handler_classes.append(OnHandoffStoreHandler)
+            handler_classes.append(HandoffBandStoreHandler)
         handler_classes.append(OnComputeStoreHandler)
         self._store_handlers: dict[StoreTrigger, StoreTriggerHandler] = {
             handler_cls.trigger: handler_cls(self.config, self._events_tracker)
             for handler_cls in handler_classes
         }
+        for handler in self._store_handlers.values():
+            if isinstance(handler, HandoffBandStoreHandler):
+                handler.band = self
+        self._init_write_back_band()
 
     # Holds the manager lock for the current schedule(), or None between steps.
     # Read and written only by the scheduler thread, so it needs no
@@ -452,8 +466,9 @@ class OffloadingConnectorScheduler:
         or None if the backend deferred a lookup."""
         hit_count = 0
         defer_lookup = False
-        for local_idx, key in enumerate(keys):
-            result = self.manager.lookup(key, req_context)
+        for local_idx, (key, result) in enumerate(
+            lookup_results(self.manager, keys, req_context, stop_at_miss=True)
+        ):
             match result:
                 case LookupResult.HIT | LookupResult.HIT_PENDING:
                     self._events_tracker.record_lookup(
@@ -487,8 +502,13 @@ class OffloadingConnectorScheduler:
         pending_in_window = False
         consecutive_hits = 0
         required_window = initial_window_size or sliding_window_size
+        batch = lookup_batch(self.manager, keys, req_context)
         for idx in range(len(keys) - 1, -1, -1):
-            match self.manager.lookup(keys[idx], req_context):
+            match (
+                batch[idx]
+                if batch is not None
+                else self.manager.lookup(keys[idx], req_context)
+            ):
                 case LookupResult.HIT:
                     consecutive_hits += 1
                 case LookupResult.HIT_PENDING:
@@ -728,6 +748,13 @@ class OffloadingConnectorScheduler:
         complete_hit, full_attention_hit_boundary = self._lookup_complete_chunks(
             req_status, max_num_new_tokens
         )
+        granted, pending = self._answer_tail_hit(
+            req_status, complete_hit, max_num_new_tokens
+        )
+        if pending:
+            return None
+        if granted is not None:
+            return granted
         num_hit_tokens = self._lookup_partial_tail_hit(
             req_status, complete_hit, full_attention_hit_boundary, max_num_new_tokens
         )
@@ -985,6 +1012,9 @@ class OffloadingConnectorScheduler:
                     req_status.deferred_lookup_start_time = lookup_start
             else:
                 self._maybe_observe_lookup_async_delay(req_status)
+                self._maybe_set_prompt_boundary(
+                    req_status, num_computed_tokens + num_hit_tokens
+                )
         req_status.update_num_hit_chunks(num_computed_tokens + (num_hit_tokens or 0))
 
         sync_load = self._reserve_sync_load(
@@ -1160,8 +1190,8 @@ class OffloadingConnectorScheduler:
                 group_keys_to_load = offload_keys[start_chunk_idx:end_chunk_idx]
                 if partial_tail_boundary is not None:
                     group_keys_to_load.append(
-                        req_status.register_boundary_key(
-                            group_config.group_idx, partial_tail_boundary
+                        self._boundary_load_key(
+                            req_status, group_config.group_idx, partial_tail_boundary
                         )
                     )
                 keys_to_load.extend(group_keys_to_load)
@@ -1192,6 +1222,15 @@ class OffloadingConnectorScheduler:
 
         for handler in self._store_handlers.values():
             handler.on_load_scheduled(req_status, num_cached_tokens)
+        self._load_tail_only_groups(
+            req_status,
+            blocks,
+            num_cached_tokens,
+            keys_to_load,
+            dst_block_ids,
+            group_sizes,
+            block_indices,
+        )
 
         src_spec = self.manager.prepare_load(keys_to_load, req_status.req_context)
         dst_spec = GPULoadStoreSpec(
@@ -1220,6 +1259,7 @@ class OffloadingConnectorScheduler:
         if self._chunks_being_loaded is not None and not sync_load:
             self._chunks_being_loaded.update(keys_to_load)
         req_status.partial_tail_boundary = None
+        req_status.tail_key = None
 
     def _update_req_states(self, scheduler_output: SchedulerOutput) -> None:
         """Update request states from the Scheduler's output."""
@@ -1416,10 +1456,12 @@ class OffloadingConnectorScheduler:
             # stored indices have not moved. A manager that cannot write is
             # offered no chunks, so it issues no store, and no GPU block is
             # fenced for a transfer that would never happen.
+            self._write_through = self._write_through_enabled()
             for handler in self._store_handlers.values():
                 sink = _StoreJobSink(self, handler.trigger)
                 handler.build_store_jobs(scheduler_output, self._req_status, sink)
                 store_jobs |= sink.jobs
+            store_jobs |= self._band_store_jobs()
         meta = OffloadingConnectorMetadata(
             load_jobs=self._current_batch_load_jobs,
             store_jobs=store_jobs,
@@ -1434,6 +1476,7 @@ class OffloadingConnectorScheduler:
             if req_status is None:
                 continue
             req_status.finished_signaled = True
+            self._record_run(req_status)
             self.manager.on_request_finished(req_status.req_context)
             if not req_status.transfer_jobs:
                 self._remove_request(req_id)
@@ -1442,6 +1485,7 @@ class OffloadingConnectorScheduler:
         self._current_batch_sync_load_bytes = 0
         self._current_batch_jobs_to_flush = set()
         self._current_batch_allocated_block_ids = set()
+        self._band_step_end()
 
         # Last manager call of the step, after every prepare_store and
         # on_request_finished above. on_schedule_end is documented as running at
@@ -1465,6 +1509,9 @@ class OffloadingConnectorScheduler:
         A cache reset fence also keeps it stepping: the flush must reach the
         workers and their reports come back before on_reset_flushed().
         """
+        flushing = self._band_push_work()
+        if flushing is not None:
+            return flushing
         if self._job_statuses or self._reset_fence:
             return True
         with self._manager_locked():
@@ -1550,6 +1597,8 @@ class OffloadingConnectorScheduler:
             if job_status.pending_count > 0:
                 continue
             assert job_status.pending_count == 0
+            if self._band_job_done(job_id, job_status):
+                continue
 
             req_status = self._req_status[job_status.req_id]
             if job_status.is_store:
@@ -1579,6 +1628,7 @@ class OffloadingConnectorScheduler:
                 self.manager.complete_load(job_status.keys, req_status.req_context)
                 if self._chunks_being_loaded:
                     self._chunks_being_loaded.difference_update(job_status.keys)
+            self._band_note_completed(job_status)
             if self._block_id_to_pending_jobs:
                 # Sliding window blocks are tracked from store creation
                 # and must be cleaned up unconditionally.
@@ -1597,6 +1647,7 @@ class OffloadingConnectorScheduler:
 
     def get_stats(self) -> OffloadingConnectorStats | None:
         stats: OffloadingConnectorStats | None = None
+        self._band_stats()
         if not self._connector_stats.is_empty():
             stats = self._connector_stats
             self._connector_stats = OffloadingConnectorStats()
@@ -1662,6 +1713,7 @@ class OffloadingConnectorScheduler:
         # Update offload keys with final block hash so the store handlers can
         # create store jobs for the last block(s) on the next schedule step.
         req_status.update_offload_keys()
+        self._band_request_finished(req_status)
 
         # Keep req_status alive: the store handlers process finished_req_ids
         # on the next step, and the cleanup follows their store jobs.
@@ -1719,6 +1771,7 @@ class OffloadingConnectorScheduler:
         for req_id, status in list(self._req_status.items()):
             if status.req.is_finished():
                 if not status.finished_signaled:
+                    self._record_run(status)
                     self.manager.on_request_finished(status.req_context)
                 self._remove_request(req_id)
 
@@ -1728,9 +1781,11 @@ class OffloadingConnectorScheduler:
         for status in self._req_status.values():
             status.transfer_jobs.clear()
             status.partial_tail_boundary = None
+            status.tail_key = None
 
         # Discard jobs and save job_counter to be able to discard worker responses
         self._stale_job_threshold = self._job_counter
+        self._band_reset()
         if self._job_statuses:
             self._reset_fence.update(
                 (job_id, job.pending_count)
