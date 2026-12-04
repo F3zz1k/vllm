@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Inkling2: platform-specific implementations live under `nvidia/`; configs,
+"""Inkling2: platform-specific implementations live under `nvidia/` and, for
+the looped checkpoints (Inkling 2 Mini) on Intel XPU, under `xpu/`; configs,
 processing, quantization metadata and the DSpark speculator are shared."""
 
 from typing import TYPE_CHECKING
@@ -17,7 +18,24 @@ __all__ = [
 ]
 
 
+def _xpu_getattr(name: str):
+    if name == "Inkling2LoopForConditionalGeneration":
+        from .xpu import model
+
+        return model.Inkling2LoopForConditionalGeneration
+    if name == "Inkling2DSparkModel":
+        from .xpu import dspark
+
+        return dspark.Inkling2DSparkModel
+    raise NotImplementedError(f"{name} is not ported to XPU")
+
+
 def __getattr__(name: str):
+    if name in __all__:
+        from vllm.platforms import current_platform
+
+        if current_platform.is_xpu():
+            return _xpu_getattr(name)
     if name == "Inkling2DSparkModel":
         from .nvidia import dspark
 
