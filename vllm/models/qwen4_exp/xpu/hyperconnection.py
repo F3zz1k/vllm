@@ -750,11 +750,14 @@ class HyperConnection(nn.Module):
         ) or _WeightContainer([self.hc_dim, self.lowrank])
         if has_inject:
             # The checkpoint's down and injection weights share one GEMM, with its
-            # row count padded to 16 like the NVIDIA model.
+            # row count padded to 16 like the NVIDIA model. The padding is extra
+            # output rows, not a checkpoint shard: as a third output size it
+            # would be a shard no checkpoint tensor fills.
             pad = -(self.lowrank + self.hc) % 16
             self.input_mix_weight_down_block_inject = MergedColumnParallelLinear(
                 self.hc_dim,
-                [self.lowrank, self.hc] + ([pad] if pad else []),
+                [self.lowrank, self.hc],
+                padding_size=pad,
                 bias=False,
                 quant_config=quant_config,
                 prefix=f"{prefix}.input_mix_weight_down_block_inject",
