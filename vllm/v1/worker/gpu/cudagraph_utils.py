@@ -174,6 +174,9 @@ class CudaGraphManager:
         ubatch_runner: "UBatchRunner | None" = None,
         decode_request_sizes: Sequence[int] | None = None,
     ):
+        """`dynamic_decode_tiers`: under a dynamic draft-length schedule, capture one decode
+        tier per scheduled verify length (the target model). False for a drafter whose
+        query per request is fixed whatever the schedule (DFlash family)."""
         self.vllm_config = vllm_config
         self.decode_request_sizes = decode_request_sizes
         self.device = device
