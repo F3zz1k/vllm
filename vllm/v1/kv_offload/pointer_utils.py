@@ -59,9 +59,12 @@ def resolve_device_pointers(
     vectorized lookup: base_ptr + block_id * row_stride.
     """
     block_ids = device_spec.block_ids
-    group_sizes = device_spec.group_sizes
-    block_indices = device_spec.block_indices
     group_data_refs = kv_caches.group_data_refs
+    # Tail-only groups (answer tails) follow the offloading groups; a spec
+    # that does not transfer them leaves them out.
+    num_missing = len(group_data_refs) - len(device_spec.group_sizes)
+    group_sizes = [*device_spec.group_sizes, *([0] * num_missing)]
+    block_indices = [*device_spec.block_indices, *([0] * num_missing)]
 
     assert len(group_sizes) == len(group_data_refs)
     assert len(block_indices) == len(group_sizes)
