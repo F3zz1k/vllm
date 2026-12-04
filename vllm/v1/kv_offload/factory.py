@@ -70,3 +70,8 @@ OffloadingSpecFactory.register_spec(
 OffloadingSpecFactory.register_spec(
     "FSOffloadingSpec", "vllm.v1.kv_offload.fs.spec", "FSOffloadingSpec"
 )
+OffloadingSpecFactory.register_spec(
+    "SharedPoolOffloadingSpec",
+    "vllm.v1.kv_offload.shared_pool.spec",
+    "SharedPoolOffloadingSpec",
+)

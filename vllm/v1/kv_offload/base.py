@@ -621,12 +621,17 @@ class GPULoadStoreSpec(BlockIDsLoadStoreSpec):
         block_ids: list[int],
         group_sizes: Sequence[int],
         block_indices: Sequence[int],
+        settled: bool = False,
     ):
         super().__init__(block_ids)
         assert sum(group_sizes) == len(block_ids)
         assert len(block_indices) == len(group_sizes)
         self.group_sizes: Sequence[int] = group_sizes
         self.block_indices: Sequence[int] = block_indices
+        # Store source blocks no in-flight or later forward writes (the
+        # write-back band's held free blocks): the copy needs no wait for the
+        # compute stream and may run beside, and finish before, other stores.
+        self.settled: bool = settled
 
 
 @dataclass(slots=True)
@@ -736,6 +741,8 @@ class DevicePointers:
     group_block_counts: tuple[int, ...]  # device blocks per group
     group_data_ref_counts: tuple[int, ...]  # data_refs per group
     block_indices: tuple[int, ...]  # logical block offset per group
+    # GPULoadStoreSpec.settled of a store: no compute-stream wait, own lane
+    settled: bool = False
 
 
 class DevicePointerGroupInfo(NamedTuple):
@@ -888,3 +895,13 @@ class OffloadingSpec(ABC):
 
         """
         pass
+
+    def get_worker_handshake(self) -> Any:
+        """Worker side: facts the scheduler side must agree with, sent once
+        after KV cache registration (picklable); None to send nothing."""
+        return None
+
+    def set_worker_handshakes(self, handshakes: dict[int, Any]) -> None:
+        """Scheduler side: every worker's get_worker_handshake(), by TP rank,
+        delivered before the first request is scheduled."""
+        return None

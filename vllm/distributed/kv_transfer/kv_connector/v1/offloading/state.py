@@ -11,7 +11,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
 )
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
-from vllm.v1.core.kv_cache_utils import is_mamba_prefix_caching_group
+from vllm.v1.core.kv_cache_utils import BlockHash, is_mamba_prefix_caching_group
 from vllm.v1.core.single_type_kv_cache_manager import (
     SingleTypeKVCacheManager,
     SlidingWindowManager,
@@ -110,6 +110,11 @@ class SchedulerOffloadConfig(NamedTuple):
     # Lookahead block hashes already cover positions past the computed tokens.
     num_hash_lookahead_tokens: int = 0
     cache_hit_alignment_tokens: int | None = None
+    # Answer tails ride the write-back band and the request's load
+    # (enable_answer_tail_offload, write_back_band.answer_tail_config);
+    # tail-only groups follow the offloading groups in every transfer spec.
+    answer_tail_offload: bool = False
+    tail_only_group_ids: tuple[int, ...] = ()
 
     @property
     def supports_handoff(self) -> bool:
@@ -181,6 +186,13 @@ class SchedulerOffloadConfig(NamedTuple):
                 )
             )
         kv_group_configs = tuple(kv_group_configs_list)
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.write_back_band import (  # noqa: E501
+            answer_tail_config,
+        )
+
+        answer_tail_offload, tail_only_group_ids = answer_tail_config(
+            vllm_config, kv_cache_config, spec.blocks_per_chunk, kv_group_configs
+        )
         has_partial_recurrent_group = any(
             config.requires_cow_source for config in kv_group_configs
         )
@@ -244,6 +256,8 @@ class SchedulerOffloadConfig(NamedTuple):
             ),
             num_hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
             cache_hit_alignment_tokens=cache_hit_alignment,
+            answer_tail_offload=answer_tail_offload,
+            tail_only_group_ids=tail_only_group_ids,
         )
 
 
@@ -270,6 +284,9 @@ class RequestOffloadState:
     max_load_tokens: int | None = None
     # upper bound on tokens to offload for this request; None means no cap
     max_offload_tokens: int | None = None
+    # Store at compute time even while the pool is full (the write-through
+    # gate is closed), e.g. for a prefix that is primed in order to be pinned.
+    write_through: bool = False
     # number of hits in the GPU cache
     num_locally_computed_tokens: int = 0
     # In-flight job IDs. Per the connector's invariant, at any given time
@@ -281,6 +298,9 @@ class RequestOffloadState:
     # Fine-grained token boundary selected beyond the last complete offload
     # chunk. It is consumed when the corresponding load is scheduled.
     partial_tail_boundary: int | None = None
+    # The answer tail that boundary resumes from: its rows are loaded under the
+    # tail's hash rather than the block hash at the boundary.
+    tail_key: BlockHash | None = None
     # Loaded attention keys cover their token positions. Recurrent state
     # supports the whole reused external prefix.
     load_key_ranges: list[tuple[int, int, OffloadKey]] = field(default_factory=list)
@@ -319,6 +339,8 @@ class RequestOffloadState:
                 self.req.request_id,
                 self.max_offload_tokens,
             )
+
+        self.write_through = bool(params) and params.get("write_through") is True
 
     def update_offload_keys(self) -> None:
         for group_config, group_state in zip(

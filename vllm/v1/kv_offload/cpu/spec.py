@@ -147,11 +147,7 @@ class CPUOffloadingSpec(OffloadingSpec):
         if not 0 <= self.async_init_pin_pace < float("inf"):
             raise ValueError("async_init_pin_pace must be a finite number >= 0")
 
-        cpu_bytes_to_use = self.extra_config.get("cpu_bytes_to_use")
-        if not cpu_bytes_to_use:
-            raise Exception(
-                "cpu_bytes_to_use must be specified in kv_connector_extra_config"
-            )
+        cpu_bytes_to_use = self._cpu_bytes_to_use()
 
         world_size = config.parallel.world_size
         self.num_chunks = 0
@@ -225,6 +221,15 @@ class CPUOffloadingSpec(OffloadingSpec):
     def config_info_keys(cls, extra_config: dict[str, Any]) -> tuple[str, ...]:
         """Return the label names CPUOffloadingManager.config_info() fills."""
         return CPUOffloadingInfo.config_info_keys()
+
+    def _cpu_bytes_to_use(self) -> int:
+        """Host bytes for the CPU tier; sizes num_chunks."""
+        cpu_bytes_to_use = self.extra_config.get("cpu_bytes_to_use")
+        if not cpu_bytes_to_use:
+            raise Exception(
+                "cpu_bytes_to_use must be specified in kv_connector_extra_config"
+            )
+        return int(cpu_bytes_to_use)
 
     @override
     def get_manager(self) -> OffloadingManager:
