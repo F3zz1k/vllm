@@ -3,6 +3,7 @@
 
 # Adapted from
 # https://github.com/lm-sys/FastChat/blob/168ccc29d3f7edc50823016105c024fe2282732a/fastchat/protocol/openai_api_protocol.py
+import os
 import time
 from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal
@@ -259,7 +260,59 @@ class ChatCompletionNamedToolChoiceParam(OpenAIBaseModel):
     type: Literal["function"] = "function"
 
 
+# B70-0009/0010/0012: server-side request defaults for Flash-Next, env-driven and
+# off when unset (carried from the b70.7 engine). B70_THINKING_BUDGET is a per-effort
+# table "low=512,...,default=8192"; B70_DEFAULT_PRESENCE_PENALTY and
+# B70_DEFAULT_REPETITION_DETECTION ("max=1,min=1,count=128") apply when a request does
+# not set the field; B70_REASONING_EFFORT_ALIAS=1 maps {"reasoning": {"effort": ...}}.
+_B70_OFF_EFFORTS = ("none", "off", "false", "0", "disabled")
+
+
+def _b70_thinking_budget(effort, ctk) -> int | None:
+    spec = os.environ.get("B70_THINKING_BUDGET")
+    if not spec:
+        return None
+    ctk = ctk or {}
+    if ctk.get("enable_thinking") is False:
+        return None
+    if effort is None:
+        effort = ctk.get("reasoning_effort")
+    e = str(effort).strip().lower() if effort is not None else "default"
+    if e in _B70_OFF_EFFORTS:
+        return None
+    table = dict(kv.strip().split("=", 1) for kv in spec.split(",") if "=" in kv)
+    v = table.get(e, table.get("default"))
+    return int(v) if v not in (None, "", "-1") else None
+
+
+def _b70_repetition_detection(req) -> RepetitionDetectionParams | None:
+    if "repetition_detection" in req.model_fields_set:
+        return req.repetition_detection
+    spec = os.environ.get("B70_DEFAULT_REPETITION_DETECTION")
+    if not spec:
+        return req.repetition_detection
+    kv = dict(x.strip().split("=", 1) for x in spec.split(",") if "=" in x)
+    return RepetitionDetectionParams(
+        max_pattern_size=int(kv.get("max", 1)),
+        min_pattern_size=int(kv.get("min", 1)),
+        min_count=int(kv.get("count", 128)),
+    )
+
+
 class ChatCompletionRequest(OpenAIBaseModel):
+    @model_validator(mode="before")
+    @classmethod
+    def _b70_reasoning_effort_alias(cls, data):
+        if os.environ.get("B70_REASONING_EFFORT_ALIAS", "0") != "1":
+            return data
+        if isinstance(data, dict) and data.get("reasoning_effort") is None:
+            r = data.get("reasoning")
+            if isinstance(r, dict) and isinstance(r.get("effort"), str):
+                e = r["effort"].strip().lower()
+                if e in ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"):
+                    data = {**data, "reasoning_effort": e}
+        return data
+
     # Ordered by official OpenAI API documentation
     # https://platform.openai.com/docs/api-reference/chat/create
     messages: list[ChatCompletionMessageParam]
@@ -827,6 +880,12 @@ class ChatCompletionRequest(OpenAIBaseModel):
                 )
             except ValueError as e:
                 raise VLLMValidationError(str(e), parameter=b70_cjk.XARG) from e
+        if "presence_penalty" not in self.model_fields_set and os.environ.get(
+            "B70_DEFAULT_PRESENCE_PENALTY"
+        ):  # B70-0009
+            sampling_params["presence_penalty"] = float(
+                os.environ["B70_DEFAULT_PRESENCE_PENALTY"]
+            )
         return SamplingParams.from_optional(
             n=self.n,
             **sampling_params,
@@ -858,12 +917,14 @@ class ChatCompletionRequest(OpenAIBaseModel):
             thinking_token_budget=(
                 self.thinking_token_budget
                 if self.thinking_token_budget is not None
+                else _b70_thinking_budget(self.reasoning_effort, self.chat_template_kwargs)
+                if os.environ.get("B70_THINKING_BUDGET")
                 else default_sampling_params.get("thinking_token_budget")
             ),
             allowed_token_ids=self.allowed_token_ids,
             extra_args=extra_args or None,
             skip_clone=True,  # Created fresh per request, safe to skip clone
-            repetition_detection=self.repetition_detection,
+            repetition_detection=_b70_repetition_detection(self),
             routed_experts_prompt_start=self.routed_experts_prompt_start,
         )
 
