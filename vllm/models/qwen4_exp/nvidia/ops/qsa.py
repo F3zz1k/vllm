@@ -14,6 +14,7 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
 from vllm.models.qwen4_exp.nvidia.ops import qsa_fp8
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, tl, triton
+from vllm.utils.torch_utils import nvfp4_kv_cache_full_dim
 
 
 @lru_cache(maxsize=1)
@@ -733,9 +734,13 @@ def qsa_sparse_paged_attention(
     v_scale_cache: torch.Tensor | None = None,
     int8_dot: int = 0,
     valid_counts: torch.Tensor | None = None,
+    kv_nvfp4: bool = False,
 ) -> torch.Tensor:
-    """Run sparse GQA directly over paged BF16, FP8-e4m3 or int8 per-token-head
-    K/V caches.
+    """Run sparse GQA directly over paged BF16, FP8-e4m3, int8 per-token-head or
+    NVFP4 K/V caches.
+
+    ``kv_nvfp4`` (XPU): uint8 K/V rows of ``nvfp4_kv_cache_full_dim(head_dim)``
+    bytes, packed E2M1 then E4M3 block scales (``ops/qsa_nvfp4``).
 
     ``int8_dot`` (XPU, int8 per-token-head caches): 1 runs Q.K in int8, 2 also
     P.V; see the XPU tile kernel.
@@ -776,7 +781,8 @@ def qsa_sparse_paged_attention(
             )
     elif valid_counts.shape != (q.shape[0],) or valid_counts.dtype != torch.int32:
         raise ValueError("QSA valid counts must be one int32 count per query")
-    if q.shape[2] != k_cache.shape[3] or q.shape[1] % k_cache.shape[2]:
+    cache_dim = nvfp4_kv_cache_full_dim(q.shape[2]) if kv_nvfp4 else q.shape[2]
+    if cache_dim != k_cache.shape[3] or q.shape[1] % k_cache.shape[2]:
         raise ValueError("QSA sparse attention requires valid grouped-query heads")
     head_dim = q.shape[2]
     assert head_dim >= 16 and (head_dim & (head_dim - 1)) == 0
@@ -791,7 +797,10 @@ def qsa_sparse_paged_attention(
         assert k_scale is None and v_scale is None
     else:
         assert k_cache.dtype != torch.int8, "an int8 QSA KV needs its scale caches"
-    is_fp8 = k_cache.dtype not in (torch.bfloat16, torch.int8)
+    if kv_nvfp4:
+        assert k_cache.dtype == torch.uint8, "an NVFP4 QSA KV is uint8 storage"
+        assert not pth_scales and not int8_dot
+    is_fp8 = not kv_nvfp4 and k_cache.dtype not in (torch.bfloat16, torch.int8)
     if is_fp8:
         assert k_scale is not None and v_scale is not None
         # Host pre-multiply: fold the K dequant scale into the attention scale
@@ -828,8 +837,10 @@ def qsa_sparse_paged_attention(
     if not q.shape[0]:
         return out
 
-    if valid_counts is None and qsa_fp8.use_fp8_decode_kernel(
-        q.shape[0] * k_cache.shape[2], k_cache.dtype
+    if (
+        valid_counts is None
+        and not kv_nvfp4
+        and qsa_fp8.use_fp8_decode_kernel(q.shape[0] * k_cache.shape[2], k_cache.dtype)
     ):
         return qsa_fp8.qsa_sparse_paged_decode(
             q,
@@ -858,6 +869,7 @@ def qsa_sparse_paged_attention(
         pth_scales,
         int8_dot,
         valid_counts=valid_counts,
+        kv_nvfp4=kv_nvfp4,
     )
 
 
@@ -877,6 +889,7 @@ def _qsa_sparse_paged_splitk(
     int8_dot: int = 0,
     *,
     valid_counts: torch.Tensor | None,
+    kv_nvfp4: bool = False,
 ) -> torch.Tensor:
     """The split-K kernel (and merge) at _select_config's config.
 
@@ -906,8 +919,10 @@ def _qsa_sparse_paged_splitk(
             block_m,
             pth_scales=pth_scales,
             int8_dot=int8_dot,
+            kv_nvfp4=kv_nvfp4,
         )
     assert not int8_dot, "the int8 dot is an XPU attn2 path"
+    assert not kv_nvfp4, "the NVFP4 read is an XPU attn2 path"
     physical_indices = valid_counts is not None
     if valid_counts is None:
         valid_counts = indices[:, -1]

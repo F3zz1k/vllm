@@ -45,6 +45,7 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     triton_scalar_specialization_rep,
 )
 from vllm.triton_utils import tl, triton
+from vllm.utils.torch_utils import nvfp4_kv_cache_full_dim
 
 logger = init_logger(__name__)
 
@@ -132,6 +133,28 @@ def _attn2_dequant(tile):
         return tile
 
 
+@triton.jit
+def _attn2_nvfp4_dequant(packed, shift, scale_bytes):
+    """E2M1 nibbles (bit 3 = sign) times their E4M3 block scale, in fp32.
+
+    The layout of ``nvidia/ops/qsa_nvfp4._store_qat_row``: element 2j is the low
+    nibble of data byte j, 2j+1 the high one; magnitudes {0, .5, 1, 1.5, 2, 3, 4,
+    6}. Same decode as upstream's XPU split-K (#71939); every product is exact in
+    BF16 (at most 5 significant bits).
+    """
+    code = (packed.to(tl.int32) >> shift) & 0xF
+    mag = code & 7
+    exponent = mag >> 1
+    mantissa = (mag & 1).to(tl.float32)
+    value = tl.where(
+        exponent == 0,
+        0.5 * mantissa,
+        (1.0 + 0.5 * mantissa) * tl.math.exp2((exponent - 1).to(tl.float32)),
+    )
+    value = tl.where((code & 8) != 0, -value, value)
+    return value * scale_bytes.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+
+
 @triton.jit(do_not_specialize=["num_rows", "num_requests"])
 def _qsa_attn2_tile_kernel(
     q_ptr,
@@ -182,7 +205,11 @@ def _qsa_attn2_tile_kernel(
     ALIGN8: tl.constexpr = False,
     KV_ALIGN: tl.constexpr = 8,
     V_OFF: tl.constexpr = 0,
+    KV_NVFP4: tl.constexpr = False,
 ) -> None:
+    # KV_NVFP4: uint8 K/V rows of HEAD_DIM // 2 packed E2M1 bytes then
+    # HEAD_DIM // 16 E4M3 block scales; each head_dim chunk is decoded to Q's
+    # dtype (BF16, exact) before its dot. The strides are in bytes.
     # I8DOT (needs KV_PTH): q_ptr is int8 Q with one fp32 scale per (token, query
     # head) at q_scale_ptr. 1: Q.K is an int8 x int8 -> int32 dot (no widening),
     # scores = S * q_scale * k_scale in FP32; P.V stays BF16. 2: P.V in int8 too:
@@ -307,14 +334,30 @@ def _qsa_attn2_tile_kernel(
                         mask=head_mask[:, None],
                         other=0.0,
                     )
-                    k_chunk = tl.load(
-                        k_base[None, :] + c * DC + dc_offsets[:, None],
-                        mask=valid[None, :],
-                        other=0.0,
-                    )
-                    scores = tl.dot(
-                        q_chunk, _attn2_dequant(k_chunk).to(q_chunk.dtype), acc=scores
-                    )
+                    if KV_NVFP4:
+                        dims = c * DC + dc_offsets
+                        k_chunk = _attn2_nvfp4_dequant(
+                            tl.load(
+                                k_base[None, :] + (dims // 2)[:, None],
+                                mask=valid[None, :],
+                                other=0,
+                            ),
+                            ((dims % 2) * 4)[:, None],
+                            tl.load(
+                                k_base[None, :] + HEAD_DIM // 2 + (dims // 16)[:, None],
+                                mask=valid[None, :],
+                                other=0,
+                            ),
+                        ).to(q_chunk.dtype)
+                    else:
+                        k_chunk = _attn2_dequant(
+                            tl.load(
+                                k_base[None, :] + c * DC + dc_offsets[:, None],
+                                mask=valid[None, :],
+                                other=0.0,
+                            )
+                        ).to(q_chunk.dtype)
+                    scores = tl.dot(q_chunk, k_chunk, acc=scores)
                 if KV_PTH:
                     k_token_scale = tl.load(
                         k_scale_ptr
@@ -399,6 +442,22 @@ def _qsa_attn2_tile_kernel(
                         other=0,
                     )
                     out_chunk = tl.dot(pv_weights, v_chunk).to(tl.float32)
+                elif KV_NVFP4:
+                    dims = c * DC + dc_offsets
+                    v_chunk = _attn2_nvfp4_dequant(
+                        tl.load(
+                            v_base[:, None] + (dims // 2)[None, :],
+                            mask=valid[:, None],
+                            other=0,
+                        ),
+                        ((dims % 2) * 4)[None, :],
+                        tl.load(
+                            v_base[:, None] + HEAD_DIM // 2 + (dims // 16)[None, :],
+                            mask=valid[:, None],
+                            other=0,
+                        ),
+                    ).to(q_ptr.dtype.element_ty)
+                    out_chunk = tl.dot(pv_weights.to(v_chunk.dtype), v_chunk)
                 else:
                     v_chunk = _attn2_dequant(
                         tl.load(
@@ -563,8 +622,11 @@ def qsa_sparse_paged_attention_attn2(
     block_m: int,
     pth_scales: dict | None = None,
     int8_dot: int = 0,
+    kv_nvfp4: bool = False,
 ) -> torch.Tensor:
     """Launch the kernels; ``qsa_sparse_paged_attention`` validated the inputs.
+
+    ``kv_nvfp4``: uint8 NVFP4 K/V rows, decoded in the tile kernel (BF16 dots).
 
     ``pth_scales`` carries the scale kwargs of an int8 per-token-head cache
     (``qsa_pth_scale_kwargs``); empty or None for BF16/FP8. ``int8_dot`` (1 or
@@ -576,7 +638,7 @@ def qsa_sparse_paged_attention_attn2(
     num_kv_heads = k_cache.shape[2]
     group_size = q.shape[1] // num_kv_heads
     selection_width = logical_indices.shape[1] - 1
-    if q.shape[0] < _INT8_DOT_MIN_ROWS:
+    if q.shape[0] < _INT8_DOT_MIN_ROWS or kv_nvfp4:
         int8_dot = 0
     launch = _select_launch(q.shape[0], use_prefill_config, int8_dot)
     dc = head_dim // launch.num_dchunk
@@ -658,6 +720,7 @@ def qsa_sparse_paged_attention_attn2(
             **_launch_options(launch),
             **(pth_scales or {}),
             **int8_kwargs,
+            **({"KV_NVFP4": True} if kv_nvfp4 else {}),
         )
         _qsa_attn2_merge_kernel[(rows, q.shape[1])](
             partial_output,
@@ -699,7 +762,19 @@ def warmup_qsa_sparse_paged_attention_attn2(
     """
     pth_scales: dict = {}
     int8_kwargs: dict = {}
-    if kv_cache.dtype == torch.int8:
+    nvfp4_kwargs: dict = {}
+    if (
+        kv_cache.dtype == torch.uint8
+        and head_dim is not None
+        and kv_cache.shape[-1] == 2 * nvfp4_kv_cache_full_dim(head_dim)
+    ):
+        # NVFP4: uint8 rows read as bytes, not an e4m3 view.
+        assert not int8_dot, "the int8 dot needs an int8 per-token-head cache"
+        key_cache, value_cache = kv_cache.transpose(1, 2).split(
+            nvfp4_kv_cache_full_dim(head_dim), dim=-1
+        )
+        nvfp4_kwargs = {"KV_NVFP4": True}
+    elif kv_cache.dtype == torch.int8:
         from ...nvidia.ops.qsa import qsa_pth_kv_views, qsa_pth_warmup_views
 
         assert head_dim is not None, "int8 per-token-head warmup needs head_dim"
@@ -716,7 +791,9 @@ def warmup_qsa_sparse_paged_attention_attn2(
         key_cache, value_cache = kv_cache.transpose(1, 2).split(head_dim, dim=-1)
     # An fp8 cache is allocated as uint8 storage and handed over as an e4m3 view.
     cache_dtype = (
-        torch.float8_e4m3fn if kv_cache.dtype == torch.uint8 else key_cache.dtype
+        torch.float8_e4m3fn
+        if kv_cache.dtype == torch.uint8 and not nvfp4_kwargs
+        else key_cache.dtype
     )
     num_kv_heads = key_cache.shape[2]
     group_size = num_query_heads // num_kv_heads
@@ -822,6 +899,7 @@ def warmup_qsa_sparse_paged_attention_attn2(
             **_launch_options(launch),
             **pth_scales,
             **tile_kwargs,
+            **nvfp4_kwargs,
             grid=(num_rows, num_kv_heads, 1),
         )
         _qsa_attn2_merge_kernel.warmup(
