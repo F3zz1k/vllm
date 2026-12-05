@@ -1069,12 +1069,9 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         # pointer, which Triton cannot lower below sm_89.
         from .ops.qsa import fp8_kv_view_is_native
 
-        # The fused writer stores BF16/FP8 rows; NVFP4 rows take the separate
-        # store (upstream fuses it; not carried).
         self.use_fused_qsa_prepare = (
             self.use_fused_qk_norm_rope_gate
             and self.indexer.use_fused_pre_indexer
-            and not self.impl.is_nvfp4
             and (self.kv_cache_torch_dtype != torch.uint8 or fp8_kv_view_is_native())
         )
         # Without a quant config here (BF16, or ModelOpt FP4, which keeps

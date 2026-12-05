@@ -6,6 +6,8 @@ import torch
 
 from vllm.triton_utils import tl, triton
 
+from .qsa_nvfp4 import _store_qat_row
+
 
 @triton.jit
 def _norm_rope(
@@ -217,6 +219,7 @@ def _qsa_prepare_kernel(
     MAIN_PAGE_SIZE: tl.constexpr,
     MAIN_KV_PTH: tl.constexpr = False,
     MAIN_V_OFF: tl.constexpr = 0,
+    MAIN_NVFP4: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     num_index_work = num_k_work + tl.cdiv(num_tokens, TILE_T_Q) * tl.cdiv(HQ, TILE_H_Q)
@@ -271,7 +274,23 @@ def _qsa_prepare_kernel(
                     + (slot % MAIN_PAGE_SIZE) * main_cache_stride_token
                     + kv_head * main_cache_stride_head
                 )
-                if MAIN_KV_PTH:
+                if MAIN_NVFP4:
+                    # NVFP4 cell: K row then V row, each packed E2M1 + E4M3
+                    # scales (ops/qsa_nvfp4); the K row is assembled in
+                    # registers, as upstream's fused writer does (#71659).
+                    HALF_R: tl.constexpr = o1.shape[0]
+                    rotated_dim = dims % HALF_R
+                    lower = tl.gather(o1, rotated_dim, 0)
+                    upper = tl.gather(o2, rotated_dim, 0)
+                    key = tl.where(
+                        dims < HALF_R, lower, tl.where(dims < 2 * HALF_R, upper, y)
+                    )
+                    _store_qat_row(dst, key.to(tl.bfloat16).to(tl.float32), MAIN_D)
+                    v = tl.load(src + MAIN_HK * MAIN_D + dims)
+                    _store_qat_row(
+                        dst + MAIN_D // 2 + MAIN_D // 16, v.to(tl.float32), MAIN_D
+                    )
+                elif MAIN_KV_PTH:
                     # int8 per-token-head cell: K | K scale | pad, then V at
                     # MAIN_V_OFF | V scale | pad. Pad bytes are not written.
                     _store_rotated_int8_pth(dst, y, o1, o2)
@@ -585,6 +604,7 @@ def qsa_prepare(
     main_k_scale: float,
     main_v_scale: float,
     main_kv_pth: bool = False,
+    main_nvfp4: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Normalize Q, compress K, then update the circular raw state.
 
@@ -614,12 +634,22 @@ def qsa_prepare(
         assert main_v_off % 4 == 0 and main_head_dim % 4 == 0
         assert all(stride % 4 == 0 for stride in main_kv_cache.stride()[:3])
         assert main_kv_cache.data_ptr() % 4 == 0
+    elif main_nvfp4:
+        # The cell holds two packed rows; the head dim is the QK-norm width.
+        main_head_dim = main_q_norm_weight.shape[-1]
+        if main_kv_cache.dtype != torch.uint8 or main_kv_cache.shape[-1] != 2 * (
+            main_head_dim // 2 + main_head_dim // 16
+        ):
+            raise ValueError("main_nvfp4 needs a uint8 NVFP4 cache")
+        assert main_kv_cache.stride(-1) == 1
     else:
         main_head_dim = main_kv_cache.shape[-1] // 2
     num_main_kv_heads = main_kv_cache.shape[2]
     num_main_q_heads = main_qkv.shape[1] // (2 * main_head_dim) - num_main_kv_heads
     main_gate_out = main_qkv.new_empty(num_tokens, num_main_q_heads, main_head_dim)
-    main_q_out = torch.empty_like(main_gate_out, dtype=main_kv_cache.dtype)
+    # Q in the cache's dtype (FP8 with an FP8 cache); BF16 with NVFP4.
+    main_q_dtype = torch.bfloat16 if main_nvfp4 else main_kv_cache.dtype
+    main_q_out = torch.empty_like(main_gate_out, dtype=main_q_dtype)
     if num_tokens == 0:
         return main_q_out, main_gate_out
     num_q_heads, head_dim = q_out.shape[1:]
@@ -721,6 +751,7 @@ def qsa_prepare(
         MAIN_D=main_head_dim,
         MAIN_PAGE_SIZE=main_kv_cache.shape[1],
         **({"MAIN_KV_PTH": True, "MAIN_V_OFF": main_v_off} if main_kv_pth else {}),
+        **({"MAIN_NVFP4": True} if main_nvfp4 else {}),
         num_warps=1,
     )
     return main_q_out, main_gate_out
