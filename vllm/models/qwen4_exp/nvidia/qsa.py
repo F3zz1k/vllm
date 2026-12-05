@@ -979,15 +979,15 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         self.kv_cache_torch_dtype = kv_cache_dtype_str_to_dtype(
             self.kv_cache_dtype, model_config
         )
-        # uint8 storage must hold e4m3 bytes (not, e.g., fp8_e5m2): Q and the
-        # kernels assume e4m3.
+        # uint8 storage must hold e4m3 bytes (not, e.g., fp8_e5m2) or NVFP4 rows:
+        # Q and the kernels assume one of those.
         if self.kv_cache_torch_dtype not in (
             torch.bfloat16,
             torch.uint8,
             torch.int8,
         ) or (
             self.kv_cache_torch_dtype == torch.uint8
-            and self.kv_cache_dtype not in ("fp8", "fp8_e4m3")
+            and self.kv_cache_dtype not in ("fp8", "fp8_e4m3", "nvfp4")
         ):
             raise NotImplementedError(
                 "Qwen4Exp QSA requires BF16, FP8-e4m3 (uint8) or int8 "
@@ -1042,10 +1042,11 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             prefix=f"{prefix}.indexer",
         )
         self.block_topk = self.indexer.token_topk // self.indexer.compress_ratio
-        # An FP8 cache (uint8 storage) takes FP8 Q, with unit scale.
+        # An FP8 cache (uint8 storage) takes FP8 Q, with unit scale; NVFP4 rows
+        # are decoded to BF16 in the kernel, so their Q stays BF16.
         self.q_dtype = (
             torch.float8_e4m3fn
-            if self.kv_cache_torch_dtype == torch.uint8
+            if self.kv_cache_dtype in ("fp8", "fp8_e4m3")
             else torch.bfloat16
         )
         # An int8 per-token-head cache has no FlashInfer plan; it keeps the
