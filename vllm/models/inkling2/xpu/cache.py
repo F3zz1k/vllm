@@ -105,7 +105,7 @@ class Inkling2KVCache(nn.Module, AttentionLayerBase):
     def get_attn_backend(self) -> type[AttentionBackend]:
         return FlashAttentionBackend
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
         block_size = vllm_config.cache_config.block_size
         if self.fp8_dtype is not None and block_size != 64:
             # Final here (the platform sets it after the layers are built): the hybrid
