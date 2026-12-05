@@ -16,7 +16,7 @@ from vllm.tokenizers.hf import HfTokenizer, ThreadSafeHFTokenizerMixin
 from vllm.utils.async_utils import make_async
 from vllm.utils.func_utils import supports_kw
 
-from .hf import BaseHfRenderer
+from .hf import HfRenderer
 from .inputs import DictPrompt
 from .inputs.preprocess import parse_dec_only_prompt
 from .params import ChatParams
@@ -76,7 +76,7 @@ def _reorder_tool_results(
     return normalized
 
 
-class Qwen4Renderer(BaseHfRenderer[HfTokenizer]):
+class Qwen4Renderer(HfRenderer):
     """Render prompts with the checkpoint's native Qwen4 chat encoder."""
 
     _server_owned_chat_template_kwargs = HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS
