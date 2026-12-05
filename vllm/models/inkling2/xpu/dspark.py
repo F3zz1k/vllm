@@ -38,6 +38,7 @@ from vllm.v1.attention.backends.flash_attn import (
 )
 
 from ..configs import Inkling2DSparkConfig
+from ..speculator_config import Inkling2DSparkSpeculatorConfig
 from .ops.dspark import (
     block_attention,
     add_softcap,
@@ -453,6 +454,7 @@ class Inkling2DSparkModel(nn.Module):
     """DSpark draft for Inkling2; plugged in by `Inkling2DSparkSpeculator`."""
 
     # The speculator this is a draft model of (see SpeculativeDraftModel).
+    speculator_config_class = Inkling2DSparkSpeculatorConfig
     allow_patterns_overrides = ["mtp.safetensors"]
     has_own_embed_tokens = False
     has_own_lm_head = False
