@@ -367,6 +367,10 @@ def _fused_moe(moe, prefill: bool = False):
         from vllm_xpu_kernels.fused_moe_interface import XpuFusedMoe
 
         t = (moe.prefill_store if prefill else moe.store).t
+        # The stores hold the grouped GEMM's own [E, K, N] layout. vllm-xpu-kernels 0.1.17+
+        # takes vLLM's loaded [E, N, K] and rewrites it in place unless the weight carries
+        # this mark (0.1.16 read the kernel layout directly and only checks the mark for int4).
+        t["w13"].xpu_fused_moe = True
         k = XpuFusedMoe(w13=t["w13"], w13_scales=t.get("w13_scale"), w13_bias=None,
                         w2=t["w2"], w2_scales=t.get("w2_scale"), w2_bias=None,
                         n_experts_per_token=moe.top_k, activation="situ",
