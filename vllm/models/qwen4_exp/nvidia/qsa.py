@@ -42,6 +42,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import (
     STR_DTYPE_TO_TORCH_DTYPE,
     kv_cache_dtype_str_to_dtype,
+    nvfp4_kv_cache_full_dim,
 )
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -125,13 +126,15 @@ def indexer_projection_mismatch(
 
 # Main KV cache dtypes of the QSA layers. int8_per_token_head: int8 K/V with one
 # fp32 scale per (token, KV head) stored inline after each head, the
-# TRITON_ATTN packing.
+# TRITON_ATTN packing. nvfp4: Qwen4's QAT format (#71659), per K/V head a row of
+# head_dim // 2 packed E2M1 bytes then head_dim // 16 E4M3 block scales.
 _QSA_CACHE_DTYPES: tuple[CacheDType, ...] = (
     "auto",
     "bfloat16",
     "fp8",
     "fp8_e4m3",
     "int8_per_token_head",
+    "nvfp4",
 )
 
 
@@ -501,8 +504,8 @@ class Qwen4ExpQSAImpl(
             )
         if kv_cache_dtype not in _QSA_CACHE_DTYPES:
             raise NotImplementedError(
-                "Qwen4Exp QSA requires a BF16, FP8-e4m3 or int8 per-token-head "
-                "main KV cache"
+                "Qwen4Exp QSA requires a BF16, FP8-e4m3, int8 per-token-head or "
+                "NVFP4 main KV cache"
             )
         self.num_heads = num_heads
         self.head_size = head_size
@@ -510,6 +513,23 @@ class Qwen4ExpQSAImpl(
         self.num_kv_heads = num_kv_heads
         self.kv_cache_dtype = kv_cache_dtype
         self.index_group = index_group
+        self.is_nvfp4 = get_kv_quant_mode(kv_cache_dtype).is_nvfp4
+        # Bytes (NVFP4) or elements of one K or V head row in the cache.
+        self.cache_head_size = (
+            nvfp4_kv_cache_full_dim(head_size) if self.is_nvfp4 else head_size
+        )
+        if self.is_nvfp4:
+            if head_size % 16:
+                raise NotImplementedError("QSA NVFP4 needs head_dim % 16 == 0")
+            if index_group is not None:
+                raise NotImplementedError("QSA NVFP4 does not support HiSparse")
+            if not current_platform.is_xpu():
+                # The CUDA NVFP4 kernels (upstream qsa_nvfp4) are not carried.
+                raise NotImplementedError("QSA NVFP4 is carried for XPU only")
+            logger.info_once(
+                "Qwen4Exp QSA main KV cache: NVFP4 (packed E2M1 + E4M3 scale per "
+                "16 values, dequantized in the attn2 kernel)."
+            )
         if self.is_int8_pth:
             if index_group is not None:
                 # kv_view reads HiSparse rows as plain K|V halves; the inline
@@ -593,7 +613,15 @@ class Qwen4ExpQSAImpl(
                 kv_quant_mode=KVQuantMode.INT8_PER_TOKEN_HEAD,
             )
             return
-        key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
+        key_cache, value_cache = kv_cache.transpose(1, 2).split(
+            self.cache_head_size, dim=-1
+        )
+        if self.is_nvfp4:
+            from .ops.qsa_nvfp4 import qsa_store_nvfp4_cache
+
+            qsa_store_nvfp4_cache(key_cache, slot_mapping, key)
+            qsa_store_nvfp4_cache(value_cache, slot_mapping, value)
+            return
         # The op's dtype argument names "auto" and the quantized formats only. A
         # plain dtype string spelling the K/V's own dtype (a draft's explicit
         # "bfloat16") is the same write as "auto".
@@ -783,7 +811,7 @@ class Qwen4ExpQSAImpl(
             )
         else:
             key_cache, value_cache = kv_cache.transpose(1, 2).split(
-                self.head_size, dim=-1
+                self.cache_head_size, dim=-1
             )
         if self.kv_cache_dtype in ("fp8", "fp8_e4m3"):
             # The cache is allocated as uint8; on sm_89+ and XPU reinterpret the
@@ -827,6 +855,7 @@ class Qwen4ExpQSAImpl(
             v_scale_cache=v_scale_cache,
             int8_dot=self.int8_dot,
             valid_counts=valid_counts,
+            kv_nvfp4=self.is_nvfp4,
         )
 
 
@@ -1039,9 +1068,12 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         # pointer, which Triton cannot lower below sm_89.
         from .ops.qsa import fp8_kv_view_is_native
 
+        # The fused writer stores BF16/FP8 rows; NVFP4 rows take the separate
+        # store (upstream fuses it; not carried).
         self.use_fused_qsa_prepare = (
             self.use_fused_qk_norm_rope_gate
             and self.indexer.use_fused_pre_indexer
+            and not self.impl.is_nvfp4
             and (self.kv_cache_torch_dtype != torch.uint8 or fp8_kv_view_is_native())
         )
         # Without a quant config here (BF16, or ModelOpt FP4, which keeps
@@ -1119,6 +1151,9 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 cache_role=SparseCacheRole.SPARSE,
                 topk_buffer_width=self.indexer.output_width,
                 is_index_group_leader=True,
+                state_content_bytes=(
+                    2 * self.impl.cache_head_size if self.impl.is_nvfp4 else None
+                ),
             )
         )
         return FullAttentionManager.layer_config(spec)
