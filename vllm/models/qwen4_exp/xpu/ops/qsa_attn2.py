@@ -344,11 +344,15 @@ def _qsa_attn2_tile_kernel(
                 -float("inf"),
             )
             lse_rows = partial_lse_ptr + partial_row * NUM_QUERY_HEADS + first_head
-            if I8DOT >= 1:
+            if I8DOT >= 1 or BLOCK_M < 8:
                 # IGC 2.41.5 dies with a SIGFPE building the 1-D store of this
                 # row vector when its parent layout is the int8 DPAS one; the
                 # same values stored as a [BM, DC] tile masked to column 0
-                # build and run.
+                # build and run. IGC 2.42.6 dies the same way on the BF16/FP8
+                # DPAS layout when BLOCK_M < 8 (repeatCount 4 or 2) and
+                # GROUP_SIZE == BLOCK_M (the head mask folds to all-true): 4
+                # query heads per KV head, Qwen4 at TP4. Wider tiles keep the
+                # 1-D store, so their binaries are unchanged.
                 tl.store(
                     lse_rows + head_offsets[:, None] + 0 * dc_offsets[None, :],
                     tile_lse[:, None] + tl.zeros((BLOCK_M, DC), dtype=tl.float32),
