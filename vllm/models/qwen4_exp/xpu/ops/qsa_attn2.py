@@ -524,6 +524,16 @@ _GRF_MODE = {"grf_mode": "256"}
 _PREFILL_ROWS = 2048
 
 
+# Query-head rows of one tile. IGC 2.41.5 dies with a SIGFPE building the tile
+# kernel at 4 rows (Qwen4-35B-A3B at TP=4: 4 query heads per KV head), so pad to
+# the 8-row DPAS shape; rows past GROUP_SIZE are masked.
+_MIN_BLOCK_M = 8
+
+
+def _block_m(group_size: int) -> int:
+    return max(_MIN_BLOCK_M, triton.next_power_of_2(group_size))
+
+
 def _select_launch(
     num_rows: int, use_prefill_config: bool, int8_dot: int = 0
 ) -> _Launch:
@@ -639,7 +649,7 @@ def qsa_sparse_paged_attention_attn2(
             GROUP_SIZE=group_size,
             HEAD_DIM=head_dim,
             NUM_QUERY_HEADS=q.shape[1],
-            BLOCK_M=block_m,
+            BLOCK_M=_block_m(block_m),
             BLOCK_N=launch.block_n,
             NUM_DCHUNK=launch.num_dchunk,
             TILES_PER_PROG=tiles_per_prog,
@@ -803,7 +813,7 @@ def warmup_qsa_sparse_paged_attention_attn2(
             GROUP_SIZE=group_size,
             HEAD_DIM=head_dim,
             NUM_QUERY_HEADS=num_query_heads,
-            BLOCK_M=triton.next_power_of_2(group_size),
+            BLOCK_M=_block_m(group_size),
             BLOCK_N=launch.block_n,
             NUM_DCHUNK=launch.num_dchunk,
             TILES_PER_PROG=tiles_per_prog,
