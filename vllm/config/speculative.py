@@ -88,6 +88,7 @@ MTPModelTypes = Literal[
     "exaone4_5_mtp",
     "qwen3_next_mtp",
     "qwen4_exp_mtp",
+    "qwen4_moe_mtp",
     "qwen3_5_mtp",
     "longcat_flash_mtp",
     "bailing_hybrid_v3_mtp",
@@ -1066,7 +1067,15 @@ class SpeculativeConfig:
             hf_config.update(
                 {"n_predict": n_predict, "architectures": ["Qwen3NextMTP"]}
             )
-        if hf_config.model_type in {"qwen4_exp", "qwen4_exp_text"}:
+        # Qwen4-35B-A3B renames the Qwen4-Exp model types and keeps the
+        # architecture, so its MTP draft is the same implementation.
+        if hf_config.model_type in {
+            "qwen4_exp",
+            "qwen4_exp_text",
+            "qwen4_moe",
+            "qwen4_moe_text",
+            "qwen4_moe_mtp",
+        }:
             hf_config.model_type = "qwen4_exp_mtp"
         if hf_config.model_type == "qwen4_exp_mtp":
             text_config = get_hf_text_config(hf_config)
