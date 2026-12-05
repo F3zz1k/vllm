@@ -417,7 +417,24 @@ def linear(x: torch.Tensor, w: torch.Tensor, w_scale: torch.Tensor | None = None
 
         q, sc, _ = vops.scaled_int8_quant(x.contiguous(), None, None, True)
         xq = (q, sc.reshape(-1).float())
-    return torch.ops._xpu_C.int8_scaled_mm(xq[0], xq[1], w.t(), w_scale, x.dtype, None)
+    if _ONEDNN_INT8_MM:
+        return torch.ops._xpu_C.int8_scaled_mm(xq[0], xq[1], w.t(), w_scale, x.dtype, None)
+    # Kernels builds without our oneDNN int8 GEMM (the published vllm-xpu-kernels wheels):
+    # the Triton W8A8 GEMM l35's own int8 linears fall back to.
+    from vllm.model_executor.layers.quantization.compressed_tensors.triton_scaled_mm import (
+        triton_scaled_mm)
+
+    return triton_scaled_mm(xq[0], w.t(), scale_a=xq[1], scale_b=w_scale, out_dtype=x.dtype)
+
+
+def _has_onednn_int8_mm() -> bool:
+    try:
+        return hasattr(torch.ops._xpu_C, "int8_scaled_mm")
+    except (AttributeError, RuntimeError):
+        return False
+
+
+_ONEDNN_INT8_MM = _has_onednn_int8_mm()
 
 
 def route_fused(x, weight, bias, top_k: int, route_scale: float):
