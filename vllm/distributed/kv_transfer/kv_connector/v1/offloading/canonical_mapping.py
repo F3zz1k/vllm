@@ -19,6 +19,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.ssm_conv_transfer_utils import
     derive_mamba_conv_split,
 )
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
+from vllm.logger import init_logger
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -33,6 +34,8 @@ from vllm.v1.kv_offload.base import CanonicalPageMapping, CopyRun
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+
+logger = init_logger(__name__)
 
 # Version of the canonical byte format; bump on any layout change
 CANONICAL_FORMAT_VERSION = 1
@@ -603,6 +606,18 @@ def derive_canonical_mappings(
                     break
                 per_rank.append(mapping)
             if len(per_rank) != group_size:
+                kv = kv_caches.get(layer_name)
+                logger.warning_once(
+                    "Canonical KV offload: no canonical mapping for %s (%s, "
+                    "block_size %s, kv heads %s, cache shape %s, strides %s); it "
+                    "gets an opaque page",
+                    layer_name,
+                    type(spec).__name__,
+                    getattr(spec, "block_size", None),
+                    getattr(spec, "num_kv_heads", None),
+                    tuple(kv.shape) if isinstance(kv, torch.Tensor) else type(kv).__name__,
+                    tuple(kv.stride()) if isinstance(kv, torch.Tensor) else None,
+                )
                 page = _unpadded_page_size(spec)
                 if page is None:
                     continue
@@ -613,3 +628,100 @@ def derive_canonical_mappings(
             _verify_tiling(layer_name, per_rank)
             mappings[layer_name] = per_rank[my_rank]
     return mappings
+
+
+def static_canonical_page_size(
+    spec: KVCacheSpec, tp_size: int, total_kv_heads: int
+) -> int | None:
+    """Canonical page bytes of a layer without its cache tensor (no CP), as
+    _layer_mapping derives them; None when the layer cannot be certified."""
+    if isinstance(spec, MambaSpec):
+        sc = short_conv_state_runs(spec, tp_size, 0)
+        if sc is not None:
+            return sc[1]
+        if mamba_state_runs(spec, tp_size, 0) is None:
+            return None
+        return tp_size * spec.state_content_size_bytes
+    if not isinstance(spec, AttentionSpec) or spec.kv_quant_mode.is_per_token_head:
+        return None
+    page = spec.real_page_size_bytes
+    if getattr(spec, "cache_role", None) == SparseCacheRole.INDEXER or (
+        spec.num_kv_heads == 1 and spec.head_size_v == 0
+    ):
+        return page
+    if isinstance(spec, MLAAttentionSpec):
+        return page
+    return (tp_size if total_kv_heads >= tp_size else total_kv_heads) * page
+
+
+def overlaid_canonical_offsets(
+    items: list[tuple[int, int, int, int]],
+) -> tuple[list[int], int]:
+    """Canonical row offsets of block pages whose GPU bytes may overlay.
+
+    Each item is (start, end, group, canonical_size): one layer's page within a
+    block (start and end in the block's address space) and its canonical size.
+    Cache groups overlay each other in a block-outer cache (a block belongs to
+    one group at a time), so a row holds one group's pages: pages that overlap
+    across groups share a slot of the row, each group packs its own pages in
+    the slot from its start, and the slot is as large as its largest group.
+    Returns (offset per item, row bytes per block). Both sides of the pool (the
+    scheduler from the cache config, the worker from its tensors) call this.
+    """
+    order = sorted(range(len(items)), key=lambda i: (items[i][0], items[i][1], i))
+    slots: list[list[int]] = []
+    slot_end = None
+    for i in order:
+        start, end = items[i][0], items[i][1]
+        if slot_end is None or start >= slot_end:
+            slots.append([i])
+            slot_end = end
+        else:
+            slots[-1].append(i)
+            slot_end = max(slot_end, end)
+    offsets = [0] * len(items)
+    row = 0
+    for members in slots:
+        used: dict[int, int] = {}
+        for i in members:
+            group, size = items[i][2], items[i][3]
+            offsets[i] = row + used.get(group, 0)
+            used[group] = used.get(group, 0) + size
+        row += max(used.values())
+    return offsets, row
+
+
+def canonical_row_bytes_per_block(
+    kv_cache_config: KVCacheConfig,
+    group_ids: list[int],
+    tp_size: int,
+    total_kv_heads: int,
+) -> int | None:
+    """Canonical row bytes per block of a block-outer cache, from the config
+    alone (the scheduler has no tensors); None when any layer of the given
+    groups cannot be certified."""
+    layer_group = {
+        name: gid
+        for gid in group_ids
+        for name in kv_cache_config.kv_cache_groups[gid].layer_names
+    }
+    specs = {
+        name: spec
+        for gid in group_ids
+        for name, spec in kv_cache_config.kv_cache_groups[gid].kv_cache_specs.items()
+    }
+    items: list[tuple[int, int, int, int]] = []
+    for tensor in kv_cache_config.kv_cache_tensors:
+        for idx, name in enumerate(tensor.layers):
+            if name not in layer_group:
+                continue
+            spec = specs[name]
+            size = static_canonical_page_size(spec, tp_size, total_kv_heads)
+            page = _unpadded_page_size(spec)
+            if size is None or page is None:
+                return None
+            start = tensor.offset + idx * tensor.layer_stride
+            items.append((start, start + page, layer_group[name], size))
+    if len(items) != len(layer_group):
+        return None
+    return overlaid_canonical_offsets(items)[1]

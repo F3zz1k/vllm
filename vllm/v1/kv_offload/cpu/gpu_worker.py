@@ -222,6 +222,45 @@ def _canonical_block_sizes(
     return canonical_bytes_per_block
 
 
+def _overlaid_offsets(
+    kv_caches: CanonicalKVCaches,
+    canonical_bytes_per_block: list[int],
+    row_bytes_per_block: int,
+) -> list[int]:
+    """Canonical row offset per tensor of a block-outer cache whose groups
+    overlay each block, laid out as the scheduler sized the row
+    (overlaid_canonical_offsets over the cache config)."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (  # noqa: E501
+        overlaid_canonical_offsets,
+    )
+
+    group_of: dict[int, int] = {}
+    page_of: dict[int, int] = {}
+    for group, refs in enumerate(kv_caches.group_data_refs):
+        for ref in refs:
+            assert group_of.setdefault(ref.tensor_idx, group) == group, (
+                "overlaid canonical rows need one group per tensor"
+            )
+            page_of[ref.tensor_idx] = max(
+                page_of.get(ref.tensor_idx, 0), ref.page_size_bytes
+            )
+    items = []
+    for t_idx, t in enumerate(kv_caches.tensors):
+        start = t.tensor.data_ptr()
+        items.append(
+            (start, start + page_of[t_idx], group_of[t_idx],
+             canonical_bytes_per_block[t_idx])
+        )
+    offsets, row = overlaid_canonical_offsets(items)
+    if row != row_bytes_per_block:
+        raise RuntimeError(
+            f"canonical_layout: the worker's overlaid row is {row} bytes per "
+            f"block, the scheduler sized {row_bytes_per_block}; remove "
+            "canonical_layout"
+        )
+    return offsets
+
+
 # Bound registration size to avoid driver limits on large host allocations.
 MAX_HOST_REGISTER_CHUNK_BYTES = 64 * 1024**3
 
@@ -1018,6 +1057,7 @@ class CPUOffloadingWorker(OffloadingWorker):
         num_cpu_chunks: int,
         mmap_region: SharedOffloadRegion | None = None,
         canonical_layout: bool = False,
+        canonical_row_bytes_per_block: int = 0,
         defer_host_setup: bool = False,
         prefault_shard: tuple[int, int] | None = None,
         pin_pace: float = 2.0,
@@ -1068,6 +1108,13 @@ class CPUOffloadingWorker(OffloadingWorker):
             else None
         )
 
+        canonical_offsets = (
+            _overlaid_offsets(
+                kv_caches, canonical_bytes_per_block, canonical_row_bytes_per_block
+            )
+            if canonical_bytes_per_block is not None and canonical_row_bytes_per_block
+            else None
+        )
         cpu_tensors: list[torch.Tensor] = []
         for t_idx, kv_cache_tensor in enumerate(kv_caches.tensors):
             gpu_page_size_bytes = kv_cache_tensor.page_size_bytes
@@ -1075,8 +1122,13 @@ class CPUOffloadingWorker(OffloadingWorker):
 
             if canonical_bytes_per_block is not None:
                 assert mmap_region is not None
-                cpu_tensor = mmap_region.create_next_canonical_view(
-                    canonical_bytes_per_block[t_idx] * blocks_per_chunk
+                size = canonical_bytes_per_block[t_idx] * blocks_per_chunk
+                cpu_tensor = (
+                    mmap_region.create_canonical_view_at(
+                        canonical_offsets[t_idx] * blocks_per_chunk, size
+                    )
+                    if canonical_offsets is not None
+                    else mmap_region.create_next_canonical_view(size)
                 )
             elif mmap_region is not None:
                 cpu_tensor = mmap_region.create_next_worker_view(cpu_page_size_bytes)

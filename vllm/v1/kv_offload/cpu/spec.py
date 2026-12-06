@@ -163,6 +163,12 @@ class CPUOffloadingSpec(OffloadingSpec):
             region_budget = int(cpu_bytes_to_use) // region_copies
             num_copies = 1 if self.replicated_layout else world_size
             kv_bytes_per_block = config.worker_kv_bytes_per_block * num_copies
+            # Overlaid canonical rows: one TP-independent row the workers fill
+            # together (each with its canonical runs), like a replicated row.
+            overlaid = config.canonical_kv_bytes_per_block > 0
+            if overlaid:
+                num_copies = 1
+                kv_bytes_per_block = config.canonical_kv_bytes_per_block
             kv_bytes_per_chunk = kv_bytes_per_block * self.blocks_per_chunk
 
             # calculate cpu_page_size_per_worker
@@ -177,6 +183,7 @@ class CPUOffloadingSpec(OffloadingSpec):
                 self.SHARED_REGION_PER_RANK
                 and self._uses_shared_region()
                 and not self.replicated_layout
+                and not overlaid
             ):
                 aligned_kv_bytes_per_chunk = world_size * round_up(
                     self.cpu_page_size_per_worker, self.BLOCK_SIZE_ALIGNMENT

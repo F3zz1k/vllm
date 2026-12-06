@@ -356,6 +356,9 @@ class SharedPoolOffloadingSpec(CPUOffloadingSpec):
                 num_cpu_chunks=self.num_chunks,
                 mmap_region=mmap_region,
                 canonical_layout=self.config.canonical_layout,
+                canonical_row_bytes_per_block=(
+                    self.config.canonical_kv_bytes_per_block
+                ),
             )
         except Exception:
             mmap_region.cleanup()

@@ -810,3 +810,26 @@ def test_nvfp4_packed_rows_cross_tp():
         assert all(m.canonical_page_size_bytes == canonical_size for m in per_rank)
         pages = [_load_one(m, reference) for m in per_rank]
         assert _store_all(per_rank, pages, canonical_size) == reference
+
+
+def test_overlaid_canonical_offsets_share_slots_across_groups():
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (  # noqa: E501
+        overlaid_canonical_offsets,
+    )
+
+    # Block of two slots. Group 0 holds one page per slot; group 1 holds two
+    # pages in slot 0 (overlaying group 0's first page) and one in slot 1.
+    items = [
+        (0, 100, 0, 200),  # g0, slot 0
+        (100, 160, 0, 120),  # g0, slot 1
+        (0, 40, 1, 80),  # g1, slot 0
+        (40, 90, 1, 90),  # g1, slot 0
+        (100, 150, 1, 50),  # g1, slot 1
+    ]
+    offsets, row = overlaid_canonical_offsets(items)
+    # slot 0 = max(200, 80 + 90) = 200; slot 1 = max(120, 50) = 120
+    assert row == 320
+    assert offsets == [0, 200, 0, 80, 200]
+    # Disjoint pages of one group are packed back to back.
+    offsets, row = overlaid_canonical_offsets([(0, 10, 0, 20), (10, 30, 0, 40)])
+    assert (offsets, row) == ([0, 20], 60)

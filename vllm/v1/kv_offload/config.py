@@ -147,5 +147,9 @@ class OffloadingConfig:
     # True when the canonical per-layer host byte layout was requested via
     # kv_connector_extra_config; certified per-layer at worker registration.
     canonical_layout: bool = False
+    # Canonical row bytes per block of a block-outer cache, whose cache groups
+    # overlay each block (overlaid_canonical_offsets); 0 = one canonical page
+    # per worker tensor, as before.
+    canonical_kv_bytes_per_block: int = 0
     # Resolved KVCacheLayout name of the worker KV cache.
     kv_cache_layout: str | None = None

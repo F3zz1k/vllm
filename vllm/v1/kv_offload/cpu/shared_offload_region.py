@@ -550,6 +550,20 @@ class SharedOffloadRegion:
         self._views.append(view)
         return view
 
+    def create_canonical_view_at(self, offset: int, size: int) -> torch.Tensor:
+        """Strided int8 view of `size` bytes at `offset` in every row: one
+        tensor's canonical cell where cache groups overlay the row (cells of
+        different groups may share bytes; a row holds one group's block)."""
+        assert offset + size <= self._row_stride
+        view = torch.as_strided(
+            self._base,
+            size=(self.num_chunks, size),
+            stride=(self._row_stride, 1),
+            storage_offset=offset,
+        )
+        self._views.append(view)
+        return view
+
     def create_kv_memoryview(self) -> memoryview:
         """Return a zero-copy memoryview over the entire KV buffer.
 

@@ -5,6 +5,7 @@
 from typing import TYPE_CHECKING
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
+    canonical_row_bytes_per_block,
     mamba_state_runs,
     short_conv_state_runs,
 )
@@ -24,9 +25,11 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheGroupRole,
+    KVCacheLayout,
     KVCacheSpec,
     MambaSpec,
     MLAAttentionSpec,
+    SparseCacheRole,
 )
 from vllm.v1.kv_offload.config import (
     OffloadingCacheConfig,
@@ -238,6 +241,12 @@ def build_offloading_config(
                 return False
             if spec.kv_quant_mode.is_per_token_head:
                 return False
+            # Single-head index caches every TP rank holds in full (QSA
+            # compressed keys, the raw-key ring): their own canonical pages.
+            if getattr(spec, "cache_role", None) == SparseCacheRole.INDEXER or (
+                spec.num_kv_heads == 1 and spec.head_size_v == 0
+            ):
+                return True
             if type(spec) is MLAAttentionSpec and issubclass(
                 group.manager_cls, FullAttentionManager
             ):
@@ -285,6 +294,27 @@ def build_offloading_config(
             )
         )
 
+    # A block-outer cache overlays its groups in each block; canonical rows do
+    # the same, so their size is the same on every TP size (the pool key).
+    canonical_kv_bytes_per_block = 0
+    layout_name = vllm_config.cache_config.kv_cache_layout
+    if (
+        is_parallelism_agnostic
+        and not replicated_layout
+        and layout_name
+        and KVCacheLayout[layout_name].is_block_outermost
+        and kv_cache_config.kv_cache_tensors
+    ):
+        canonical_kv_bytes_per_block = (
+            canonical_row_bytes_per_block(
+                kv_cache_config,
+                [group_id for group_id, _ in selected_groups],
+                parallel_config.tensor_parallel_size,
+                vllm_config.model_config.get_total_num_kv_heads(),
+            )
+            or 0
+        )
+
     kv_events_config = vllm_config.kv_events_config
     cache_dtype = (
         vllm_config.model_config.dtype
@@ -324,5 +354,6 @@ def build_offloading_config(
         ),
         replicated_layout=replicated_layout,
         canonical_layout=canonical_layout,
+        canonical_kv_bytes_per_block=canonical_kv_bytes_per_block,
         kv_cache_layout=vllm_config.cache_config.kv_cache_layout,
     )

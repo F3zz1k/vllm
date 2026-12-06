@@ -20,6 +20,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     get_tail_only_group_ids,
 )
 from vllm.logger import init_logger
+from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -149,6 +150,14 @@ class OffloadingConnectorWorker:
         unpadded_page_size_bytes: dict[str, int] = {}
         # layer_name -> size of page in bytes
         page_size_bytes: dict[str, int] = {}
+        # Canonical rows over a block-outer cache (QSA models) take every layer's
+        # own view, Mamba state views included, at the physical block stride.
+        layout_name = self.vllm_config.cache_config.kv_cache_layout
+        block_outer = bool(
+            self.spec.config.canonical_layout
+            and layout_name
+            and KVCacheLayout[layout_name].is_block_outermost
+        )
         for kv_cache_group in selected_groups:
             assert not kv_cache_group.host_resident
             num_blocks = kv_cache_config.num_blocks
@@ -176,6 +185,7 @@ class OffloadingConnectorWorker:
                     ref.stride(0) * elem_size
                     if isinstance(layer_kv_cache_spec, AttentionSpec)
                     or b70_mamba_physical_stride()
+                    or block_outer
                     else page
                 )
                 # LHBNC keeps the head dim outside the block dim, so a block is
@@ -219,9 +229,12 @@ class OffloadingConnectorWorker:
             ),
             None,
         )
+        # Canonical rows need each layer's own page and mapping, so a packed
+        # (block-outer) cache keeps the per-layer regions built above.
         if (
             packed_layer_name is not None
             and kv_cache_config.hisparse_host_num_blocks is None
+            and not self.spec.config.canonical_layout
         ):
             (tensor,) = tensors_per_block[packed_layer_name]
             num_blocks = tensor.shape[0]
@@ -264,6 +277,16 @@ class OffloadingConnectorWorker:
                         if len(tensors_per_block[first_layer_name]) == 1
                         else None
                     )
+                    if mapping is None and self.spec.config.canonical_layout:
+                        logger.warning(
+                            "Canonical KV offload: layer %s has no mapping (derived: "
+                            "%s, tensors per block: %d, page %d, unpadded %d)",
+                            layer_name,
+                            layer_name in mappings,
+                            len(tensors_per_block[first_layer_name]),
+                            page_size_bytes[layer_name],
+                            unpadded_page_size_bytes[layer_name],
+                        )
                     assert (
                         mapping is None
                         or mapping.local_page_size_bytes
