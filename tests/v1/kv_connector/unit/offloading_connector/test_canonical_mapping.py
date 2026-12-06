@@ -27,6 +27,7 @@ from vllm.v1.kv_cache_interface import (
     KVQuantMode,
     MambaSpec,
     MLAAttentionSpec,
+    SparseCacheRole,
 )
 from vllm.v1.kv_offload.base import CanonicalPageMapping, CopyRun
 
@@ -735,3 +736,77 @@ def test_derive_refuses_foreign_worker_groups():
         )
         == {}
     )
+
+
+# ---------------------------------------------------------------------------
+# Qwen4Exp QSA caches: replicated index caches, NVFP4 packed main rows
+# ---------------------------------------------------------------------------
+
+
+def _qsa_ring_spec() -> AttentionSpec:
+    # the raw-key ring: one K-only head, held whole by every TP rank
+    return AttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=128, head_size_v=0,
+        dtype=torch.bfloat16,
+    )
+
+
+def _qsa_compressed_spec() -> MLAAttentionSpec:
+    # the compressed key cache: one row per 4 tokens, INDEXER role
+    return MLAAttentionSpec(
+        block_size=64, num_kv_heads=1, head_size=128, dtype=torch.bfloat16,
+        tokens_per_state=4, cache_role=SparseCacheRole.INDEXER,
+    )
+
+
+@pytest.mark.parametrize("spec_fn", [_qsa_ring_spec, _qsa_compressed_spec])
+def test_qsa_index_caches_are_replicated(spec_fn):
+    """Every TP size maps the page onto itself, so any size reads any other's."""
+    spec = spec_fn()
+    page = spec.real_page_size_bytes
+    reference = bytes((3 + 17 * i) % 256 for i in range(page))
+    for tp in (1, 2, 4):
+        per_rank = [_mapping(spec, None, _ctx(r, tp=tp, total=2)) for r in range(tp)]
+        for m in per_rank:
+            assert m.parallelism_agnostic
+            assert m.canonical_page_size_bytes == m.local_page_size_bytes == page
+            assert _load_one(m, reference) == reference
+        assert _store_all(per_rank, [reference] * tp, page) == reference
+        _verify_tiling("layer", per_rank)
+
+
+def test_qsa_index_caches_fail_closed_under_cp():
+    for spec in (_qsa_ring_spec(), _qsa_compressed_spec()):
+        assert _try_mapping(spec, None, _ctx(0, tp=2, dcp=2, total=2)) is None
+
+
+def _nvfp4_spec(num_kv_heads: int) -> AttentionSpec:
+    # two packed rows per head: 128 E2M1 bytes + 16 E4M3 scales, K then V
+    return AttentionSpec(
+        block_size=4, num_kv_heads=num_kv_heads, head_size=256, dtype=torch.uint8,
+        kv_quant_mode=KVQuantMode.NVFP4, state_content_bytes=2 * (128 + 16),
+    )
+
+
+def _nvfp4_nhd_cache(spec) -> torch.Tensor:
+    return torch.zeros(
+        NUM_BLOCKS, spec.block_size, spec.num_kv_heads, 288, dtype=torch.uint8
+    ).permute(0, 2, 1, 3)
+
+
+def test_nvfp4_packed_rows_cross_tp():
+    """Qwen4's 2 KV heads: sharded at TP=2, replicated at TP=4; the canonical
+    page is the same bytes from both."""
+    total_heads = 2
+    canonical_size = total_heads * 4 * 288
+    reference = bytes((11 + 29 * i) % 256 for i in range(canonical_size))
+    for tp in (1, 2, 4):
+        spec = _nvfp4_spec(max(1, total_heads // tp))
+        cache = _nvfp4_nhd_cache(spec)
+        per_rank = [
+            _mapping(spec, cache, _ctx(r, tp=tp, total=total_heads)) for r in range(tp)
+        ]
+        assert all(m.parallelism_agnostic for m in per_rank)
+        assert all(m.canonical_page_size_bytes == canonical_size for m in per_rank)
+        pages = [_load_one(m, reference) for m in per_rank]
+        assert _store_all(per_rank, pages, canonical_size) == reference

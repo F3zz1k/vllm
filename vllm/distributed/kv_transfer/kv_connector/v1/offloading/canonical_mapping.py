@@ -27,6 +27,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     MambaSpec,
     MLAAttentionSpec,
+    SparseCacheRole,
 )
 from vllm.v1.kv_offload.base import CanonicalPageMapping, CopyRun
 
@@ -164,10 +165,12 @@ def _packed_kv_regions(
     num_head_shards: int,
     cp_size: int,
 ) -> list[ByteRegion] | None:
-    """K and V adjacent per (token, head), in NHD or HND stride order."""
+    """K and V adjacent per (token, head), in NHD or HND stride order. The cell
+    is the spec's content per head slot (K | V, or a packed format such as the
+    NVFP4 rows of two E2M1 halves with their E4M3 scales)."""
     bs, heads = spec.block_size, spec.num_kv_heads
     elem = kv_cache.element_size()
-    head_elems = 2 * spec.head_size
+    head_elems = _cell_elems(spec, kv_cache)
     if heads * bs * head_elems * elem != spec.real_page_size_bytes:
         return None
     _, head_stride, token_stride, inner_stride = kv_cache.stride()
@@ -252,6 +255,25 @@ def _split_kv_regions(
     return None
 
 
+def _cell_elems(spec: AttentionSpec, kv_cache: torch.Tensor) -> int:
+    """Elements of one (token, head) cell: the spec's state content per head
+    slot (2 * head_size for plain K | V)."""
+    return spec.state_content_size_bytes // kv_cache.element_size()
+
+
+def _replicated_page_mapping(page: int, ctx: _RankContext) -> CanonicalPageMapping:
+    """A TP-replicated page: every rank holds the same bytes, the canonical page
+    is the page itself."""
+    return CanonicalPageMapping(
+        canonical_page_size_bytes=page,
+        local_page_size_bytes=page,
+        runs=(CopyRun(0, 0, page, 1, page, page),),
+        num_writers=ctx.tp_size,
+        writer_index=ctx.tp_rank,
+        parallelism_agnostic=True,
+    )
+
+
 def _attention_byte_regions(
     kv_cache: torch.Tensor,
     spec: AttentionSpec,
@@ -263,7 +285,7 @@ def _attention_byte_regions(
     """Byte regions of an attention page, given this rank's head shard.
     None when the physical layout is not recognized (fail closed)."""
     bs, heads, head_size = spec.block_size, spec.num_kv_heads, spec.head_size
-    if tuple(kv_cache.shape) == (num_blocks, heads, bs, 2 * head_size):
+    if tuple(kv_cache.shape) == (num_blocks, heads, bs, _cell_elems(spec, kv_cache)):
         return _packed_kv_regions(kv_cache, spec, head_shard, num_head_shards, cp_size)
     if tuple(kv_cache.shape) == (num_blocks, 2, bs, heads, head_size):
         return _split_kv_regions(kv_cache, spec, head_shard, num_head_shards, cp_size)
@@ -407,6 +429,16 @@ def _layer_mapping(
     page = spec.real_page_size_bytes
     if ctx.cp_size > 1 and (ctx.interleave > bs or bs % ctx.interleave):
         return None
+
+    # Single-head index caches that every TP rank holds in full: the QSA
+    # compressed key cache (INDEXER role; one row per group of tokens) and its
+    # raw-key ring (one K-only head). Without CP a page is the same on every
+    # rank, so it is its own canonical page.
+    if ctx.cp_size == 1 and not spec.kv_quant_mode.is_per_token_head and (
+        getattr(spec, "cache_role", None) == SparseCacheRole.INDEXER
+        or (spec.num_kv_heads == 1 and spec.head_size_v == 0)
+    ):
+        return _replicated_page_mapping(page, ctx)
 
     if isinstance(spec, MLAAttentionSpec):
         # TP-replicated latent; CP shards its tokens across the DCP groups
