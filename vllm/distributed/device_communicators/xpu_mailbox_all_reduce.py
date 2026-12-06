@@ -140,6 +140,12 @@ def kernel_ops_present() -> bool:
     except ImportError:
         return False
     ops = _ops()
+    if not all(hasattr(ops, name) for name in _KERNEL_OPS):
+        # B70 image: the stock kernels wheel lacks the mailbox ops; the env
+        # ships them as a side library registering into _xpu_C.
+        lib = os.environ.get("VLLM_XPU_MAILBOX_LIB", "/opt/b70/libb70_mailbox.so")
+        if os.path.exists(lib):
+            torch.ops.load_library(lib)
     return all(hasattr(ops, name) for name in _KERNEL_OPS)
 
 
