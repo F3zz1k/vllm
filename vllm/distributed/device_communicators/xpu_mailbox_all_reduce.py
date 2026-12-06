@@ -128,6 +128,12 @@ def reference_all_reduce(
     return [v.to(dtype) for v in vals]
 
 
+def _as_int64(ptr: int) -> int:
+    """A device address as the op's signed int64 (same bits): Level Zero USM
+    addresses can sit above 2**63, which a schema int cannot hold."""
+    return ptr - (1 << 64) if ptr >= (1 << 63) else ptr
+
+
 def _ops():
     """The kernels' op namespace (a module-level hook, so CPU tests can
     stand in for the kernels)."""
@@ -337,7 +343,7 @@ class XpuMailboxAllReduce:
             t,
             self.inbox,
             self.outbox,
-            self.state.data_ptr(),
+            _as_int64(self.state.data_ptr()),
             self.host,
             self.slot_bytes,
             self.config.fp32_partials,
