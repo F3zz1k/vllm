@@ -211,11 +211,10 @@ class Parser:
             or not envs.VLLM_ENFORCE_STRICT_TOOL_CALLING
         ):
             return frozenset()
+        # Same resolution as `adjust_request`: an unset server level (None since
+        # l36) takes the parser's default.
         strict_level = self.tool_strict_level
-        if (
-            strict_level == ToolStrictLevel.AUTO
-            and tool_parser.default_tool_strict_level is not None
-        ):
+        if strict_level is None:
             strict_level = tool_parser.default_tool_strict_level
         tag_tools = get_structural_tag_tools(
             tool_parser.structural_tag_model, tools, "auto"
