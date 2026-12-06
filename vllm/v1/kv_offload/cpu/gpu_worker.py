@@ -234,31 +234,35 @@ def _overlaid_offsets(
         overlaid_canonical_offsets,
     )
 
-    group_of: dict[int, int] = {}
-    page_of: dict[int, int] = {}
-    for group, refs in enumerate(kv_caches.group_data_refs):
-        for ref in refs:
-            assert group_of.setdefault(ref.tensor_idx, group) == group, (
-                "overlaid canonical rows need one group per tensor"
-            )
-            page_of[ref.tensor_idx] = max(
-                page_of.get(ref.tensor_idx, 0), ref.page_size_bytes
-            )
+    # One item per layer (ref, in its group's layer order), as the scheduler
+    # builds from the cache config; layers of different groups that share a
+    # tensor must sit at one position.
     items = []
-    for t_idx, t in enumerate(kv_caches.tensors):
-        start = t.tensor.data_ptr()
-        items.append(
-            (start, start + page_of[t_idx], group_of[t_idx],
-             canonical_bytes_per_block[t_idx])
-        )
+    owners = []
+    for group, refs in enumerate(kv_caches.group_data_refs):
+        for position, ref in enumerate(refs):
+            assert ref.mapping is not None
+            items.append((group, position, ref.mapping.canonical_page_size_bytes))
+            owners.append(ref.tensor_idx)
     offsets, row = overlaid_canonical_offsets(items)
+    tensor_offsets: dict[int, int] = {}
+    for t_idx, offset in zip(owners, offsets):
+        if tensor_offsets.setdefault(t_idx, offset) != offset:
+            raise RuntimeError(
+                "canonical_layout: layers sharing a KV tensor land on different "
+                "canonical offsets; remove canonical_layout"
+            )
     if row != row_bytes_per_block:
         raise RuntimeError(
             f"canonical_layout: the worker's overlaid row is {row} bytes per "
             f"block, the scheduler sized {row_bytes_per_block}; remove "
             "canonical_layout"
         )
-    return offsets
+    logger.info(
+        "Overlaid canonical rows: %d bytes per block, %d layers on %d tensors",
+        row, len(items), len(tensor_offsets),
+    )
+    return [tensor_offsets[t_idx] for t_idx in range(len(kv_caches.tensors))]
 
 
 # Bound registration size to avoid driver limits on large host allocations.

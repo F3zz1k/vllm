@@ -655,40 +655,28 @@ def static_canonical_page_size(
 
 
 def overlaid_canonical_offsets(
-    items: list[tuple[int, int, int, int]],
+    items: list[tuple[int, int, int]],
 ) -> tuple[list[int], int]:
-    """Canonical row offsets of block pages whose GPU bytes may overlay.
+    """Canonical row offsets of a cache whose groups overlay each block.
 
-    Each item is (start, end, group, canonical_size): one layer's page within a
-    block (start and end in the block's address space) and its canonical size.
-    Cache groups overlay each other in a block-outer cache (a block belongs to
-    one group at a time), so a row holds one group's pages: pages that overlap
-    across groups share a slot of the row, each group packs its own pages in
-    the slot from its start, and the slot is as large as its largest group.
-    Returns (offset per item, row bytes per block). Both sides of the pool (the
-    scheduler from the cache config, the worker from its tensors) call this.
+    Each item is (group, position, canonical_size): a layer, its position in
+    its group's layer order and its canonical page size. A block belongs to one
+    group at a time, so a row holds one group's pages: each group packs its
+    layers from the start of the row in layer order, and the row is as large as
+    the largest group. Only the groups and the canonical sizes count, never the
+    local pages or addresses, so the row is the same on every TP size that
+    shares the block size and groups. Returns (offset per item, row bytes per
+    block). The scheduler calls it from the cache config, the worker from its
+    refs.
     """
-    order = sorted(range(len(items)), key=lambda i: (items[i][0], items[i][1], i))
-    slots: list[list[int]] = []
-    slot_end = None
-    for i in order:
-        start, end = items[i][0], items[i][1]
-        if slot_end is None or start >= slot_end:
-            slots.append([i])
-            slot_end = end
-        else:
-            slots[-1].append(i)
-            slot_end = max(slot_end, end)
+    order = sorted(range(len(items)), key=lambda i: (items[i][0], items[i][1]))
+    used: dict[int, int] = {}
     offsets = [0] * len(items)
-    row = 0
-    for members in slots:
-        used: dict[int, int] = {}
-        for i in members:
-            group, size = items[i][2], items[i][3]
-            offsets[i] = row + used.get(group, 0)
-            used[group] = used.get(group, 0) + size
-        row += max(used.values())
-    return offsets, row
+    for i in order:
+        group, _, size = items[i]
+        offsets[i] = used.get(group, 0)
+        used[group] = offsets[i] + size
+    return offsets, max(used.values(), default=0)
 
 
 def canonical_row_bytes_per_block(
@@ -700,28 +688,14 @@ def canonical_row_bytes_per_block(
     """Canonical row bytes per block of a block-outer cache, from the config
     alone (the scheduler has no tensors); None when any layer of the given
     groups cannot be certified."""
-    layer_group = {
-        name: gid
-        for gid in group_ids
-        for name in kv_cache_config.kv_cache_groups[gid].layer_names
-    }
-    specs = {
-        name: spec
-        for gid in group_ids
-        for name, spec in kv_cache_config.kv_cache_groups[gid].kv_cache_specs.items()
-    }
-    items: list[tuple[int, int, int, int]] = []
-    for tensor in kv_cache_config.kv_cache_tensors:
-        for idx, name in enumerate(tensor.layers):
-            if name not in layer_group:
-                continue
-            spec = specs[name]
-            size = static_canonical_page_size(spec, tp_size, total_kv_heads)
-            page = _unpadded_page_size(spec)
-            if size is None or page is None:
+    items: list[tuple[int, int, int]] = []
+    for gid in group_ids:
+        group = kv_cache_config.kv_cache_groups[gid]
+        for position, name in enumerate(group.layer_names):
+            size = static_canonical_page_size(
+                group.kv_cache_specs[name], tp_size, total_kv_heads
+            )
+            if size is None:
                 return None
-            start = tensor.offset + idx * tensor.layer_stride
-            items.append((start, start + page, layer_group[name], size))
-    if len(items) != len(layer_group):
-        return None
-    return overlaid_canonical_offsets(items)[1]
+            items.append((gid, position, size))
+    return overlaid_canonical_offsets(items)[1] if items else None

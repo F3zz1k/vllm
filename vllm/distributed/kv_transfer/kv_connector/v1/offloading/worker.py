@@ -253,10 +253,16 @@ class OffloadingConnectorWorker:
         block_data_refs: dict[str, list[CanonicalKVCacheRef]] = defaultdict(list)
         # Layers that alias the same bytes (cache groups overlay each other) share
         # one transfer region: exactly the views with equal address and strides.
-        aliased_layers: dict[tuple[int, tuple[int, ...]], list[str]] = defaultdict(list)
+        # Canonical rows over a block-outer cache place each layer by its own
+        # group (overlaid_canonical_offsets), so no layer shares a view there:
+        # which layers happen to share an address depends on the TP size.
+        aliased_layers: dict[tuple, list[str]] = defaultdict(list)
         for layer_name, layer_tensors in tensors_per_block.items():
             view = layer_tensors[0]
-            aliased_layers[(view.data_ptr(), view.stride())].append(layer_name)
+            key = (view.data_ptr(), view.stride())
+            if block_outer:
+                key += (layer_name,)
+            aliased_layers[key].append(layer_name)
 
         for tensor_layer_names in aliased_layers.values():
             assert len({len(tensors_per_block[n]) for n in tensor_layer_names}) == 1
