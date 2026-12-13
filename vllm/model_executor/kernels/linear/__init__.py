@@ -586,6 +586,8 @@ _POSSIBLE_KERNELS: dict[PlatformEnum, list[type[MPLinearKernel]]] = {
     PlatformEnum.XPU: [
         XPUW4A8IntLinearKernel,
         XPUwNa16LinearKernel,
+        # W8A16: int8 weights (uint8b128), dequantised in registers.
+        TritonW4A16LinearKernel,
     ],
     PlatformEnum.CPU: [
         Dynamic4bitLinearKernel,
@@ -1197,7 +1199,10 @@ def init_mxfp4_linear_kernel(
     platform = current_platform._enum
     possible = list(_POSSIBLE_MXFP4_KERNELS.get(platform, []))
 
-    if envs.VLLM_BATCH_INVARIANT and platform is PlatformEnum.CUDA:
+    if envs.VLLM_BATCH_INVARIANT and platform in (
+        PlatformEnum.CUDA,
+        PlatformEnum.ROCM,
+    ):
         possible = [k for k in possible if k.supports_batch_invariance()]
 
     # Apply --linear-backend filtering when set.

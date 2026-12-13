@@ -36,6 +36,7 @@ from transformers import (
     Qwen4ExpTextConfig,
 )
 
+from vllm import envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
@@ -48,11 +49,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
-from vllm.model_executor.layers.mamba.abstract import (
-    MambaBase,
-    get_mamba_prefill_checkpoint_alignment,
-    get_mamba_prefill_checkpoint_grid,
-)
+from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.layers.mamba.checkpoint import (
     MambaPrefillCheckpointExporter,
 )
@@ -126,6 +123,7 @@ from vllm.v1.attention.backends.short_conv_attn import (
 )
 from vllm.v1.kv_cache_interface import MambaSpec
 
+from ..common.dflash_taps import dflash_taps_next_attention_input
 from ..common.ops.ple import (
     ple_conv,
     ple_gate,
@@ -453,21 +451,15 @@ class Qwen4ExpPLE(nn.Module, MambaBase):
             num_spec=self.num_spec_tokens,
         )
 
-    def get_prefill_checkpoint_alignment(self) -> int | None:
-        return 1 if self.cache_config.enable_prefix_caching else None
-
-    def get_kv_cache_checkpoint_alignment(self, vllm_config: VllmConfig) -> int | None:
-        # The scheduler takes internal checkpoints only when every Mamba layer
-        # can export them.
-        if (
-            self.get_prefill_checkpoint_alignment() is None
-            or get_mamba_prefill_checkpoint_alignment(vllm_config) is None
-        ):
+    def get_cache_checkpoint_alignment(self) -> int | None:
+        # The window ending at a checkpoint is a copy of its last inputs, so
+        # any position works. The model takes internal prefill checkpoints only
+        # when every Mamba layer can export them (the GDN layers declare theirs
+        # when prefix caching is on), so this layer is the model's switch:
+        # off, the scheduler splits the prefill at the boundary, as before.
+        if not envs.VLLM_XPU_GDN_PREFILL_CHECKPOINTS:
             return None
-        grid = get_mamba_prefill_checkpoint_grid(vllm_config)
-        # Offsets are multiples of the grid, so the window holds only inputs.
-        assert grid >= self.hist
-        return grid
+        return 1
 
     def accept_checkpoint_tensor(self, name: str, tensor: torch.Tensor) -> None:
         """Keep one ``ngram_embedding`` checkpoint tensor (``shard_<i>.weight``
@@ -1106,20 +1098,26 @@ class Qwen4ExpDecoderLayer(nn.Module):
         block_output: torch.Tensor | None = None,
         injection: torch.Tensor | None = None,
         return_combined: bool = False,
+        return_attn_input: bool = False,
         **kwargs: object,
     ) -> (
         tuple[torch.Tensor, torch.Tensor, torch.Tensor]
         | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+        | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
     ):
         # hidden_states: [T, n_embd] (only consumed when residual is None)
         # residual: [T, hc, n_embd] (the wide hyper-connection state)
         # block_output, injection: the previous layer's combine, still pending
         # return_combined: also return the wide state with that combine applied
         # (the previous layer's completed output), which this layer computes anyway
+        # return_attn_input: also return this layer's attention input (the
+        # hyper-connection mix, after PLE), the feature DFlash2 drafters trained
+        # on SGLang captures read; needs return_combined
         if residual is None:
             # First layer: broadcast the embedding to `hc` identical streams.
             residual = hidden_states.unsqueeze(1).expand(-1, self.hc, -1).contiguous()
         assert not return_combined or block_output is not None
+        assert not return_attn_input or return_combined
         combined = residual
 
         # PLE (n-gram table) at the configured layer, before the attention mix.
@@ -1141,6 +1139,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 residual, block_output, injection
             )
             combined = residual
+        attn_input = cur.clone() if return_attn_input else None
         if self.layer_type == "linear_attention":
             cur = self.linear_attn(hidden_states=cur)
         else:
@@ -1154,6 +1153,9 @@ class Qwen4ExpDecoderLayer(nn.Module):
 
         # The wide state, and this layer's combine for the next mix to apply.
         if return_combined:
+            if return_attn_input:
+                assert attn_input is not None
+                return residual, cur, inject, combined, attn_input
             return residual, cur, inject, combined
         return residual, cur, inject
 
@@ -1345,6 +1347,16 @@ class Qwen4ExpModel(Qwen3NextModel):
             self._mtp_hidden_buffer = None
 
         self.aux_hidden_state_layers: tuple[int, ...] = ()
+        # What each DFlash2 tap captures: the attention input of the layer after
+        # it (the drafter was trained on SGLang captures) or the stream mean.
+        self.aux_next_mix = (
+            spec_config is not None
+            and spec_config.method == "dflash"
+            and spec_config.draft_model_config is not None
+            and dflash_taps_next_attention_input(
+                spec_config.draft_model_config.hf_config
+            )
+        )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -1369,24 +1381,29 @@ class Qwen4ExpModel(Qwen3NextModel):
 
         aux_hidden_states: list[torch.Tensor] = []
         block_output = injection = None
-        # DFlash2 reads a completed layer, averaged over the streams. The combine
-        # stays pending for the next mix, so the target's own results don't change
-        # with a drafter attached; the next layer of this rank applies it anyway
-        # and hands the completed state back, bitwise equal to a separate combine.
+        # DFlash2 reads a completed layer, averaged over the streams, or (a drafter
+        # trained on SGLang captures) the attention input of the next layer. The
+        # combine stays pending for the next mix, so the target's own results don't
+        # change with a drafter attached; the next layer of this rank applies it
+        # anyway and hands the completed state, or its attention input, back,
+        # bitwise equal to a separate combine.
+        next_mix = getattr(self, "aux_next_mix", False)
         reuse_next_combine = False
         for layer_idx, layer in enumerate(
             islice(self.layers, self.start_layer, self.end_layer), self.start_layer
         ):
             if reuse_next_combine:
-                residual, block_output, injection, completed = layer(
+                out = layer(
                     positions=positions,
                     hidden_states=hidden_states,
                     residual=residual,
                     block_output=block_output,
                     injection=injection,
                     return_combined=True,
+                    return_attn_input=next_mix,
                 )
-                aux_hidden_states.append(completed.mean(dim=1))
+                residual, block_output, injection, completed = out[:4]
+                aux_hidden_states.append(out[4] if next_mix else completed.mean(dim=1))
             else:
                 residual, block_output, injection = layer(
                     positions=positions,
@@ -1399,6 +1416,11 @@ class Qwen4ExpModel(Qwen3NextModel):
             if layer_idx + 1 in self.aux_hidden_state_layers:
                 if layer_idx + 1 < self.end_layer:
                     reuse_next_combine = True
+                elif next_mix:
+                    raise NotImplementedError(
+                        "A DFlash2 tap on the attention input of the next layer "
+                        f"needs a layer after {layer_idx} on this rank"
+                    )
                 else:
                     completed = layer.mlp_hyper_connection.combine(
                         residual, block_output, injection

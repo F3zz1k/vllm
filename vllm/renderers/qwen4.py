@@ -16,24 +16,11 @@ from vllm.tokenizers.hf import HfTokenizer, ThreadSafeHFTokenizerMixin
 from vllm.utils.async_utils import make_async
 from vllm.utils.func_utils import supports_kw
 
-from .hf import HfRenderer
+from .base import HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS
+from .hf import BaseHfRenderer
 from .inputs import DictPrompt
 from .inputs.preprocess import parse_dec_only_prompt
 from .params import ChatParams
-
-
-# Keys of a chat-template call the server owns (upstream defines this in
-# renderers/base.py; this tree's base has no server-owned key check yet).
-HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS = frozenset(
-    {
-        "tokenize",
-        "padding",
-        "max_length",
-        "tokenizer_kwargs",
-        "return_dict",
-        "return_tensors",
-    }
-)
 
 
 def _reorder_tool_results(
@@ -76,7 +63,7 @@ def _reorder_tool_results(
     return normalized
 
 
-class Qwen4Renderer(HfRenderer):
+class Qwen4Renderer(BaseHfRenderer[HfTokenizer]):
     """Render prompts with the checkpoint's native Qwen4 chat encoder."""
 
     _server_owned_chat_template_kwargs = HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS

@@ -13,6 +13,7 @@ from torch import nn
 from transformers import Qwen4ExpTextConfig
 
 from vllm import _custom_ops as ops
+from vllm import envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig, get_current_vllm_config_or_none
 from vllm.config.cache import CacheDType
@@ -1117,6 +1118,14 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             raise ValueError(f"Duplicate layer name: {self.layer_name}")
         static_context[self.layer_name] = self
 
+        # VLLM_XPU_QWEN4_COMPILE=1: the QSA transaction runs as one opaque op,
+        # so torch.compile traces the layer around it, not into it.
+        self.qsa_opaque_op = bool(
+            envs.VLLM_XPU_QWEN4_COMPILE and current_platform.is_xpu()
+        )
+        if self.qsa_opaque_op:
+            from ..xpu.ops import qsa_run  # noqa: F401  (registers the op)
+
     def process_weights_after_loading(self) -> None:
         self._k_scale_float = self._k_scale.item()
         self._v_scale_float = self._v_scale.item()
@@ -1183,6 +1192,30 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             reserve_qsa_prefill_scratch(output.device)
             logits_bytes = 0
             cfg = get_current_vllm_config_or_none()
+            if current_platform.is_xpu():
+                # The XPU attn2 partials workspace, held the same way at its
+                # worst case (a per-call allocation would be invisible here).
+                from ..xpu.ops.qsa_attn2 import reserve_qsa_attn2_profile_workspace
+
+                reserve_qsa_attn2_profile_workspace(
+                    output.device,
+                    cfg.scheduler_config.max_num_batched_tokens
+                    if cfg is not None
+                    else None,
+                    self.num_heads,
+                    self.head_dim,
+                    self.topk_indices_buffer.shape[1] - 1,
+                )
+                # The union prefill workspace (VLLM_XPU_QSA_PREFILL_UNION),
+                # held the same way; nothing when the switch is off.
+                from ..xpu.ops.qsa_union import reserve_qsa_union_profile_workspace
+
+                reserve_qsa_union_profile_workspace(
+                    output.device,
+                    cfg.scheduler_config.max_num_batched_tokens
+                    if cfg is not None
+                    else None,
+                )
             if cfg is not None:
                 spec = cfg.speculative_config
                 num_spec = spec.num_speculative_tokens if spec is not None else 0
@@ -1307,16 +1340,29 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             # Norm/RoPE/gate and the K/V cache write happen inside _run_qsa.
             query = key = value = gate = None
         attn_output = qkv.new_empty(num_tokens, self.num_heads, self.head_dim)
-        self._run_qsa(
-            projected_qk,
-            positions,
-            query,
-            key,
-            value,
-            attn_output,
-            gate,
-            qkv,
-        )
+        if getattr(self, "qsa_opaque_op", False):
+            torch.ops.vllm.qwen4_exp_xpu_qsa_run(
+                projected_qk,
+                positions,
+                query,
+                key,
+                value,
+                attn_output,
+                gate,
+                qkv,
+                self.layer_name,
+            )
+        else:
+            self._run_qsa(
+                projected_qk,
+                positions,
+                query,
+                key,
+                value,
+                attn_output,
+                gate,
+                qkv,
+            )
         flat_output = attn_output.view(num_tokens, -1)
         output, _ = self.o_proj(flat_output)
         return output
