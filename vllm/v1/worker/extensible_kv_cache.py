@@ -92,6 +92,18 @@ KV_CACHE_MARGIN_FRACTION = 0.0 if current_platform.is_xpu() else 0.75
 # bursts with and without prefix hits, structured output, needles at 32K and
 # 120K, spec decode at 7 drafts) without an allocation failure.
 KV_CACHE_KEEP_RESERVE_GROWTH = not current_platform.is_xpu()
+# Share of the profiled transient peak kept free on top of it, so that the
+# torch cap leaves room for the allocator's fragmentation. The profiled peak
+# counts allocated bytes; a real long prefill also strands cached segments the
+# next block-sized request cannot use. On Arc Pro B70 (4 cards, the hybrid MoE
+# at tensor parallel 4, W4A8 experts, INT8 KV, DFlash at 7 drafts) the first 8K
+# prefill failed a 118 MiB request with torch at its cap: 18.85 GiB allocated
+# plus 0.58 GiB reserved but unallocated, against a 1.15 GiB peak, which is
+# 0.5 of the peak. Before the cap fix the same boot let torch reserve 0.5 GiB
+# more than sized, by the fraction error the fix removed, and did not fail
+# there. Platforms whose margin already scales with the peak keep nothing
+# extra.
+KV_CACHE_FRAGMENTATION_FRACTION = 0.5 if current_platform.is_xpu() else 0.0
 # Part of the margin kept for allocations outside torch's caching allocator
 # (kernel scratch, NCCL/RCCL buffers, lazily loaded code objects); the
 # allocator is capped to leave it free. The rest absorbs torch's fragmentation,
@@ -981,6 +993,7 @@ def measure_kv_cache_bytes(
     margin_fraction: float = KV_CACHE_MARGIN_FRACTION,
     margin_peak_bytes: int | None = None,
     keep_reserve_growth: bool = KV_CACHE_KEEP_RESERVE_GROWTH,
+    fragmentation_fraction: float = KV_CACHE_FRAGMENTATION_FRACTION,
 ) -> int:
     """Bytes the KV cache may occupy given the memory measured after warmup.
 
@@ -989,9 +1002,10 @@ def measure_kv_cache_bytes(
     memory plus the committed prefix) less a margin of
     `max(margin_floor_bytes, margin_fraction * transient_peak_bytes)`. The
     larger of transient_peak_bytes and torch_reserve_growth_bytes (only the
-    former without keep_reserve_growth) is then kept free in full. The margin
-    guards physical memory, so it never reduces an explicit budget that
-    already leaves that much free.
+    former without keep_reserve_growth) is then kept free in full, with
+    fragmentation_fraction of transient_peak_bytes on top for the allocator's
+    fragmentation. The margin guards physical memory, so it never reduces an
+    explicit budget that already leaves that much free.
     """
     non_kv_used = init_free_memory - free_memory - committed_bytes
     headroom = free_memory + committed_bytes
@@ -1002,7 +1016,10 @@ def measure_kv_cache_bytes(
     margin = max(margin_floor_bytes, int(margin_peak_bytes * margin_fraction))
     available = min(requested_memory - non_kv_used, headroom - margin)
     available -= kept_transient_bytes(
-        transient_peak_bytes, torch_reserve_growth_bytes, keep_reserve_growth
+        transient_peak_bytes,
+        torch_reserve_growth_bytes,
+        keep_reserve_growth,
+        fragmentation_fraction,
     )
     return max(available, 0)
 
@@ -1011,11 +1028,15 @@ def kept_transient_bytes(
     transient_peak_bytes: int,
     torch_reserve_growth_bytes: int,
     keep_reserve_growth: bool = KV_CACHE_KEEP_RESERVE_GROWTH,
+    fragmentation_fraction: float = KV_CACHE_FRAGMENTATION_FRACTION,
 ) -> int:
-    """Bytes sizing keeps free for transient activations."""
-    if not keep_reserve_growth:
-        return transient_peak_bytes
-    return max(transient_peak_bytes, torch_reserve_growth_bytes)
+    """Bytes sizing keeps free for transient activations: the peak (or the
+    reservation growth when that is kept and larger) plus the allocator's
+    fragmentation allowance."""
+    kept = transient_peak_bytes
+    if keep_reserve_growth:
+        kept = max(transient_peak_bytes, torch_reserve_growth_bytes)
+    return kept + int(transient_peak_bytes * fragmentation_fraction)
 
 
 class _KVCacheMeasurement(NamedTuple):

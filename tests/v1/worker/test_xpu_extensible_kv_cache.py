@@ -393,6 +393,10 @@ def test_margin_constants_follow_the_platform(monkeypatch, platform):
     # XPU keeps the allocated peak, not the torch reservation growth.
     assert module.KV_CACHE_KEEP_RESERVE_GROWTH is (platform != "xpu")
     assert defaults["keep_reserve_growth"] is (platform != "xpu")
+    # XPU also keeps room for the allocator's fragmentation above the peak.
+    fragmentation = 0.5 if platform == "xpu" else 0.0
+    assert module.KV_CACHE_FRAGMENTATION_FRACTION == fragmentation
+    assert defaults["fragmentation_fraction"] == fragmentation
 
 
 @pytest.mark.parametrize("platform", list(PLATFORM_MARGINS))
@@ -418,12 +422,18 @@ def test_measure_kv_cache_bytes_at_the_card_log_numbers(monkeypatch, platform):
     floor, fraction = PLATFORM_MARGINS[platform]
     non_kv_used = init_free - free - committed
     margin = max(floor, int(transient * fraction))
-    expected = min(requested - non_kv_used, free + committed - margin) - transient
+    fragmentation = int(transient * (0.5 if platform == "xpu" else 0.0))
+    expected = (
+        min(requested - non_kv_used, free + committed - margin)
+        - transient
+        - fragmentation
+    )
     assert result == expected
     # The device headroom binds on CUDA and ROCm (5.14 GiB in the card log for
-    # CUDA's margin); the budget binds on XPU, where no margin is held back.
+    # CUDA's margin); the budget binds on XPU, where no margin is held back
+    # and half the peak is kept for the allocator's fragmentation.
     if platform == "xpu":
-        assert result == requested - non_kv_used - transient
+        assert result == requested - non_kv_used - transient - fragmentation
     else:
         assert result == free + committed - margin - transient
 
@@ -440,12 +450,18 @@ def test_xpu_margin_gives_the_larger_cache(monkeypatch):
     sizes = {
         name: _import_with_platform(
             monkeypatch, rocm=name == "rocm", xpu=name == "xpu"
-        ).measure_kv_cache_bytes(**kwargs)
+        ).measure_kv_cache_bytes(**kwargs, fragmentation_fraction=0.0)
         for name in PLATFORM_MARGINS
     }
     assert sizes["xpu"] > sizes["cuda"] > sizes["rocm"]
     # The transient peak is still kept free in full on XPU.
     assert sizes["xpu"] <= int(28.18 * gib) - kwargs["transient_peak_bytes"]
+    # The fragmentation allowance takes half the peak off that.
+    xpu = _import_with_platform(monkeypatch, rocm=False, xpu=True)
+    assert (
+        sizes["xpu"] - xpu.measure_kv_cache_bytes(**kwargs)
+        == kwargs["transient_peak_bytes"] // 2
+    )
 
 
 @pytest.mark.parametrize("platform", list(PLATFORM_MARGINS))
@@ -469,16 +485,19 @@ def test_reserve_growth_at_the_card_log_numbers(monkeypatch, platform):
     result = module.measure_kv_cache_bytes(**kwargs, torch_reserve_growth_bytes=growth)
     if platform == "xpu":
         # The growth above the peak does not reduce the cache; the margin
-        # is the non-torch reserve.
-        assert result == without == int(7.28 * gib) - (1 << 28) - peak
-        assert module.kept_transient_bytes(peak, growth) == peak
+        # is the non-torch reserve, and half the peak is kept for the
+        # allocator's fragmentation.
+        allowance = int(peak * 0.5)
+        assert result == without == int(7.28 * gib) - (1 << 28) - peak - allowance
+        assert module.kept_transient_bytes(peak, growth) == peak + allowance
     else:
         assert without - result == growth - peak
         assert module.kept_transient_bytes(peak, growth) == growth
     # Explicitly either way, on every platform.
-    assert module.kept_transient_bytes(peak, growth, False) == peak
-    assert module.kept_transient_bytes(peak, growth, True) == growth
-    assert module.kept_transient_bytes(growth, peak, True) == growth
+    assert module.kept_transient_bytes(peak, growth, False, 0.0) == peak
+    assert module.kept_transient_bytes(peak, growth, True, 0.0) == growth
+    assert module.kept_transient_bytes(growth, peak, True, 0.0) == growth
+    assert module.kept_transient_bytes(peak, growth, True, 0.5) == growth + peak // 2
 
 
 @pytest.mark.parametrize("requested", [None, True, False])
@@ -2320,5 +2339,68 @@ def test_xpu_sizing_keeps_the_peak_and_the_non_torch_reserve(monkeypatch):
     assert left_free >= module.KV_CACHE_NON_TORCH_RESERVE_BYTES
     assert 552 * mib + 80 * mib <= torch_room
     assert 179 * mib <= left_free
-    # The cost: the cache gives up the reserve, nothing more.
-    assert free - num_blocks * block - peak - (1 << 28) < block
+    # The cost: the cache gives up the reserve and the fragmentation allowance,
+    # nothing more.
+    allowance = int(peak * 0.5)
+    assert torch_room >= peak + allowance
+    assert free - num_blocks * block - peak - allowance - (1 << 28) < block
+
+
+def test_xpu_sizing_holds_the_four_card_long_prefill_fragmentation(monkeypatch):
+    """The 4-card Arc Pro B70 boot whose first 8K prefill failed (llmbench runs
+    320 and 321, vLLM l35 61d9f4f8e0, kernel 7.3.8, utilization 1.0): 8.83 GiB
+    free after warmup, a 1.15 GiB allocated transient peak, torch reserving
+    18.32 GiB, so a cap of 19.47 GiB. Serving reached 18.85 GiB allocated and
+    0.58 GiB reserved but unallocated at the cap, and a 116 MiB request found
+    no free block. The cap must leave room for the allocated bytes, the
+    stranded 0.58 GiB and that request, with the non-torch reserve still free."""
+    module = _import_with_platform(monkeypatch, rocm=False, xpu=True)
+    mib, gib = 1 << 20, 1 << 30
+    free, peak, reserved = int(8.83 * gib), int(1.15 * gib), int(18.32 * gib)
+    block = int(0.8 * mib)
+    limits: list[int | None] = []
+    kv_cache = SimpleNamespace(
+        reserved_headroom_bytes=peak,
+        torch_reserve_growth_bytes=int(1.29 * gib),
+        physical_bytes=0,
+        bytes_per_block=block,
+        blocks_within=lambda num_bytes: num_bytes // block,
+        physical_bytes_for=lambda num_blocks: num_blocks * block,
+        set_torch_memory_limit=limits.append,
+    )
+    accelerator = module.torch.accelerator
+    monkeypatch.setattr(accelerator, "synchronize", lambda *args: None)
+    monkeypatch.setattr(accelerator, "empty_cache", lambda: None)
+    monkeypatch.setattr(accelerator, "memory_reserved", lambda *args: reserved)
+    monkeypatch.setattr(
+        module,
+        "current_platform",
+        SimpleNamespace(
+            is_rocm=lambda: False,
+            is_xpu=lambda: True,
+            free_device_memory=lambda device: free,
+        ),
+    )
+    monkeypatch.setattr(
+        module, "reserve_mm_ipc_gpu_memory", lambda available, *args: available
+    )
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(multimodal_config=None),
+        parallel_config=SimpleNamespace(),
+        cache_config=SimpleNamespace(gpu_memory_utilization=None),
+        kv_transfer_config=None,
+    )
+
+    num_blocks = module.measure_kv_cache_blocks(
+        kv_cache,
+        vllm_config,
+        torch.device("cpu"),
+        init_free_memory=int(28.77 * gib),
+        requested_memory=int(30.3 * gib),
+    )
+
+    cap = limits[-1]
+    needed = int((18.85 + 0.58 + 0.116) * gib)
+    assert cap >= needed
+    left_free = free - num_blocks * block - (cap - reserved)
+    assert left_free >= module.KV_CACHE_NON_TORCH_RESERVE_BYTES
