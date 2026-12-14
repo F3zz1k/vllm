@@ -273,3 +273,33 @@ def test_a_follow_up_names_the_finished_turns_tail_for_the_tier():
     follow = make_request("b", PROMPT + answer + [7, 8, 9], BLOCK, sha256)
     manager.get_computed_blocks(follow)
     assert follow.tail_candidates[0] == (resume, tail_hash)
+
+
+def test_truncating_a_tail_hit_below_its_tail_drops_the_kept_ring():
+    """A follow-up's local hit on a finished turn's tail carries the ring the
+    tail kept, and ends inside a block. When the connector offers a strictly
+    longer hit, the scheduler truncates the local hit to its last full block
+    (scheduler.py, partial_tail). The ring holds the open compression group at
+    the tail, not at the truncated endpoint, so it must be dropped like the
+    tail blocks, not adopted; the request then gets a fresh ring, as a request
+    with no local hit does. Before 2026-12-13 this asserted and killed the
+    engine (BUGS.md bug-qwen4-scheduler-asserts-in-truncate-computed-blocks-
+    under-agent-fanout)."""
+    manager = _manager()
+    finished = make_request("a", PROMPT, BLOCK, sha256)
+    held = _run_to_finish(manager, finished, OUTPUT)
+    follow = make_request("b", PROMPT + OUTPUT + list(range(2000, 2040)), BLOCK, sha256)
+
+    blocks, num_local, _ = manager.get_computed_blocks(follow)
+    assert num_local == len(PROMPT) + len(OUTPUT) - 1  # the tail hit
+    partial_tail = num_local % BLOCK
+    assert partial_tail  # ends inside a block
+    assert blocks.blocks[RING] == held[RING]  # the kept ring rides along
+
+    aligned = num_local - partial_tail
+    truncated = manager.truncate_computed_blocks(blocks, aligned)
+    assert truncated.blocks[RING] == []
+    assert truncated.blocks[FULL] == blocks.blocks[FULL][: aligned // BLOCK]
+    assert len(truncated.blocks[MAMBA]) <= aligned // BLOCK
+    # Pure slicing: the lookup result itself is untouched.
+    assert blocks.blocks[RING] == held[RING]

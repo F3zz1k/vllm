@@ -1023,10 +1023,14 @@ class KVCacheManager:
         ):
             if not group.prefix_cacheable:
                 # Scratch groups (e.g. the CSA compressor ring) hold a fixed
-                # block covering no token range, so a lookup result never
+                # block covering no token range, so a prefix lookup never
                 # carries computed blocks for them and their block size does
-                # not divide the endpoint.
-                assert not group_blocks
+                # not divide the endpoint. An answer-tail hit does carry one:
+                # the ring the finished turn kept, which holds the open
+                # compression group at the tail. Truncating below the tail
+                # makes that ring stale, so drop it like the tail blocks; the
+                # request then claims a fresh ring, and an external tail load
+                # fills it (offloading `_load_tail_only_groups`).
                 truncated.append([])
                 continue
             assert num_computed_tokens % manager.block_size == 0
