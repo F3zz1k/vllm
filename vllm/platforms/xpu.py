@@ -190,6 +190,7 @@ class XPUPlatformBase(Platform):
         "modelopt_mxfp8",
         "compressed-tensors",
         "inkling2",
+        "mistral5",
     ]
 
     @classmethod
