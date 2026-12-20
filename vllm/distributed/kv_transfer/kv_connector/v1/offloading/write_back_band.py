@@ -950,15 +950,24 @@ class WriteBackBand:
         it reports present (on the GPU or in the pool): the GPU keeps the state
         of every cached boundary, so the band can copy it from there."""
         configs = self.config.kv_group_configs
+        ref = self._chain_ref_group
         if not self._state_group_ids:
             if limit is not None:
                 by_group = [
                     keys[: (limit + 1) // configs[idx].tokens_per_chunk]
                     for idx, keys in enumerate(by_group)
                 ]
-            n = max((len(k) for k in by_group), default=0)
-            return [keys[i] for i in range(n) for keys in by_group if i < len(keys)]
-        ref = self._chain_ref_group
+            if ref is None or all(
+                c.sliding_window_size_in_chunks is None for c in configs
+            ):
+                n = max((len(k) for k in by_group), default=0)
+                return [keys[i] for i in range(n) for keys in by_group if i < len(keys)]
+            # Sliding window without recurrent state (SWA + full attention): a
+            # restore at the full-attention depth reads only the window ending
+            # there. Earlier window chunks leave the GPU unstored, so listing
+            # them would break the run at its root.
+            depth = len(by_group[ref]) * configs[ref].tokens_per_chunk
+            return self._chain_at_depth(by_group, depth) if depth else []
         if ref is None or not by_group[ref]:
             return []
         ref_tpc = configs[ref].tokens_per_chunk
@@ -978,27 +987,7 @@ class WriteBackBand:
                 break
         if not depth:
             return []
-        per_group: list[tuple[int, int, int]] = []  # (first, end) chunk per group
-        for idx, (config, keys) in enumerate(zip(configs, by_group)):
-            end = min(len(keys), depth // config.tokens_per_chunk)
-            if end <= 0 or depth % config.tokens_per_chunk:
-                per_group.append((0, 0, idx))
-                continue
-            if _holds_state(config):
-                first = end - 1
-            elif config.sliding_window_size_in_chunks is not None:
-                window = config.load_window_size_in_chunks(depth) or end
-                first = max(0, end - window)
-            else:
-                first = 0
-            per_group.append((first, end, idx))
-        n = max(end for _, end, _ in per_group)
-        chain = [
-            by_group[idx][i]
-            for i in range(n)
-            for first, end, idx in per_group
-            if first <= i < end
-        ]
+        chain = self._chain_at_depth(by_group, depth)
         if WRITE_BACK_KEEP_POINTS > 0:
             seen = set(chain)
             kept = 0
@@ -1019,6 +1008,33 @@ class WriteBackBand:
                 if kept >= WRITE_BACK_KEEP_POINTS:
                     break
         return chain
+
+    def _chain_at_depth(
+        self, by_group: list[list[OffloadKey]], depth: int
+    ) -> list[OffloadKey]:
+        """The keys a restore at ``depth`` reads, root first: full attention up
+        to depth, the sliding window ending there, and the state keys there."""
+        per_group: list[tuple[int, int, int]] = []  # (first, end) chunk per group
+        for idx, (config, keys) in enumerate(zip(self.config.kv_group_configs, by_group)):
+            end = min(len(keys), depth // config.tokens_per_chunk)
+            if end <= 0 or depth % config.tokens_per_chunk:
+                per_group.append((0, 0, idx))
+                continue
+            if _holds_state(config):
+                first = end - 1
+            elif config.sliding_window_size_in_chunks is not None:
+                window = config.load_window_size_in_chunks(depth) or end
+                first = max(0, end - window)
+            else:
+                first = 0
+            per_group.append((first, end, idx))
+        n = max(end for _, end, _ in per_group)
+        return [
+            by_group[idx][i]
+            for i in range(n)
+            for first, end, idx in per_group
+            if first <= i < end
+        ]
 
     def _point_keys(self, by_group: list[list[OffloadKey]], boundary: int) -> list[OffloadKey]:
         """What a restore at ``boundary`` reads besides the attention prefix a
