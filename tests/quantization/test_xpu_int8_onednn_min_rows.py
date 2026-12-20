@@ -11,7 +11,7 @@ import pytest
 import torch
 
 import vllm.envs as envs
-from vllm.model_executor.kernels.linear.scaled_mm import xpu as xpu_mm
+from vllm.model_executor.kernels.linear.int8 import xpu as xpu_mm
 
 _SCHEMA = (
     "int8_gemm_w8a8(Tensor A_, Tensor A_scale, Tensor? A_zp, Tensor B, "

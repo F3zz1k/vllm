@@ -280,8 +280,8 @@ def _build(model_dir: Path, port: int):
         initialize_model_parallel,
     )
     from vllm.model_executor.kernels import linear as kernels_linear
-    from vllm.model_executor.kernels.linear.scaled_mm.xpu import (
-        XPUInt8ScaledMMLinearKernel,
+    from vllm.model_executor.kernels.linear.int8.xpu import (
+        XPUInt8LinearKernel,
     )
     from vllm.model_executor.layers.fused_moe.oracle import int_wna16
     from vllm.model_executor.layers.linear import LinearBase
@@ -295,10 +295,10 @@ def _build(model_dir: Path, port: int):
     mp.setattr(
         kernels_linear,
         "choose_scaled_mm_linear_kernel",
-        lambda *args, **kwargs: XPUInt8ScaledMMLinearKernel,
+        lambda *args, **kwargs: XPUInt8LinearKernel,
     )
     mp.setattr(
-        XPUInt8ScaledMMLinearKernel,
+        XPUInt8LinearKernel,
         "is_supported",
         classmethod(lambda cls, compute_capability=None: (True, None)),
     )
@@ -531,7 +531,7 @@ def test_the_layers_take_the_served_int8_paths(traced) -> None:
         "hc_up_fold": "on",
         "hc_down_fold": "on",
         "ple_kv": "CompressedTensorsW8A8Int8",
-        "qkv_kernel": "XPUInt8ScaledMMLinearKernel",
+        "qkv_kernel": "XPUInt8LinearKernel",
     }
 
 

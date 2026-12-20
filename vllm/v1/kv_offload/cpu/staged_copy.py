@@ -1,51 +1,52 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""B70 KV offload copy machinery for gpu_worker.SingleDirectionOffloadingHandler:
-the copy thread with its two lanes (ordered, settled), staged copies (one DMA
-per page between the device and a pinned slot, CPU scatter or gather between
-the slot and the arena on the copy thread) and a debug bounds check.
+"""B70 staged KV offload copies: one DMA per page between the device and a
+pinned slot, then a CPU scatter or gather between the slot and the arena, all
+on the copy thread of a ThreadedCopyEngine (engines/threaded.py).
 
-Kept out of gpu_worker.py so that file carries only hook lines. The handler
-mixes StagedCopies in; the copy list (copy_list.py) drives the same methods on
-a bare StagedCopies.
+StagedOffloadingHandler is the worker's SingleDirectionOffloadingHandler with
+these copies; `staged_handler_factory` decides when the worker uses it. The
+copy list (copy_list.py) drives the same StagedCopies methods on a bare
+StagedCopies.
 
 Device pages are named by pre-resolved device pointers (DevicePointers, one
 per block and data ref), never by block ids, so nothing here needs the device
 tensors."""
 
 import os
-import queue
-import threading
 import time
 from collections import deque
-from typing import Any, NamedTuple
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 import torch
 
 from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import (
+    BlockIDsLoadStoreSpec,
     CanonicalKVCacheRef,
     CanonicalPageMapping,
     CopyRun,
     DevicePointers,
+    TransferResult,
+)
+from vllm.v1.kv_offload.cpu.engines.base import CopyBatch
+from vllm.v1.kv_offload.cpu.engines.threaded import (
+    ThreadedCopyEngine,
+    ThreadedCopyStream,
+)
+from vllm.v1.kv_offload.cpu.worker import (
+    SingleDirectionOffloadingHandler,
+    Transfer,
 )
 from vllm.v1.kv_offload.pointer_utils import iter_pointer_groups
 
+if TYPE_CHECKING:
+    from vllm.v1.kv_offload.cpu.copy_list import CopyList
+    from vllm.v1.kv_offload.cpu.endpoints.base import CPUEndpoint
+
 logger = init_logger(__name__)
-
-# Copy thread (2026-10-23): submit each transfer's copies from a background
-# thread instead of the caller (the engine's forward thread). On XPU the pool's
-# D2H path waits per descriptor and its H2D path does a CPU staging memcpy, both
-# inside the copy call, so on the caller they block the forward for the whole
-# copy. The caller still orders the copy after the compute stream (an event the
-# thread waits for on the host), so the data copied is the same.
-COPY_THREAD = os.environ.get("VLLM_KV_OFFLOAD_COPY_THREAD", "0") == "1"
-
-# Debug (2026-10-31): check every canonical copy descriptor against the storage
-# of the CPU tensor it was computed from before submitting it, so an address the
-# copy engine would fault on raises here with the offending descriptor instead.
-CHECK_BOUNDS = os.environ.get("VLLM_KV_OFFLOAD_CHECK_BOUNDS", "0") == "1"
 
 # Staged canonical copies (2026-11-03). Under the canonical layout with TP > 1
 # a rank's share of a canonical page is one fragment per token and head run
@@ -57,7 +58,8 @@ CHECK_BOUNDS = os.environ.get("VLLM_KV_OFFLOAD_CHECK_BOUNDS", "0") == "1"
 # D2H, 9.8 GB/s H2D measured) and the copy thread scatters or gathers the
 # fragments between the slot and the arena with strided CPU copies (11 GB/s),
 # double buffered so the CPU side of one batch overlaps the DMA of the next.
-# Needs the copy thread (the CPU work runs there, never on the forward).
+# Needs the copy thread (the CPU work runs there, never on the forward):
+# VLLM_KV_OFFLOAD_COPY_THREAD=1.
 STAGED_COPY = os.environ.get("VLLM_KV_OFFLOAD_STAGED_COPY", "1") == "1"
 STAGED_SLOT_BYTES = int(os.environ.get("VLLM_KV_OFFLOAD_STAGED_SLOT_MB", "64")) << 20
 # Slots per lane form a ring of this many bytes, all enqueued at once: in the
@@ -186,76 +188,15 @@ def staged_plans(
     return plans if stageable else None
 
 
-def check_descriptor_bounds(
-    addrs: np.ndarray, sizes: np.ndarray, tensor: torch.Tensor, what: str
-) -> None:
-    """Raise when a descriptor on the CPU side lies outside the tensor's
-    storage (VLLM_KV_OFFLOAD_CHECK_BOUNDS=1)."""
-    storage = tensor.untyped_storage()
-    lo = storage.data_ptr()
-    hi = lo + storage.nbytes()
-    bad = (addrs < lo) | (addrs + sizes.astype(np.uint64) > hi)
-    if bad.any():
-        i = int(np.argmax(bad))
-        raise RuntimeError(
-            f"KV offload CPU descriptor {i} of {what} lies outside its "
-            f"storage: {int(addrs[i]):#x} + {int(sizes[i])} not in "
-            f"[{lo:#x}, {hi:#x}), {int(bad.sum())} of {len(addrs)} bad"
-        )
-
-
-class _CopyThread:
-    """One FIFO thread running submitted copy closures in order. A closure
-    reports its own transfer failures; an exception escaping one stops the
-    thread from running any later closure (error is then set)."""
-
-    def __init__(self, name: str, device: torch.device | None) -> None:
-        self._q: queue.SimpleQueue = queue.SimpleQueue()
-        self._device = device
-        self.error: BaseException | None = None
-        self._thread = threading.Thread(target=self._run, name=name, daemon=True)
-        self._thread.start()
-
-    def submit(self, fn) -> threading.Event:
-        done = threading.Event()
-        self._q.put((fn, done))
-        return done
-
-    def _run(self) -> None:
-        if self._device is not None and self._device.type == "xpu":
-            torch.xpu.set_device(self._device)
-        while True:
-            item = self._q.get()
-            if item is None:
-                return
-            fn, done = item
-            try:
-                if self.error is None:
-                    fn()
-            except BaseException as e:  # noqa: BLE001
-                logger.exception("KV offload copy thread failed")
-                self.error = e
-            finally:
-                done.set()
-
-    def stop(self) -> None:
-        self._q.put(None)
-        self._thread.join(timeout=60)
-
-
 class StagedCopies:
-    """Copy-thread lanes and staged copies, mixed into the offloading handler.
+    """Staged copies, mixed into the offloading handler.
 
     Needs from the host class: gpu_to_cpu, cpu_tensors, _staged_refs and
     _swap_blocks_batch(src, dst, sizes, is_src_access_order_any=...)."""
 
-    # Started on first use. Declared on the class so an instance built
-    # without __init__ (copy_list, tests) still reads None.
-    _copy_thread: "_CopyThread | None" = None
-    _band_thread: "_CopyThread | None" = None
+    # Declared on the class so an instance built without __init__
+    # (copy_list, tests) still reads None.
     _staged_refs: "list[list[_StagedRef | None]] | None" = None
-    _copy_list: Any = None
-    _copy_lane = "store"
     gpu_to_cpu: bool
     cpu_tensors: list[torch.Tensor]
 
@@ -295,32 +236,6 @@ class StagedCopies:
                     segments.append((plan, p_sel, c_sel))
         assert cpu_offset == len(cpu_blocks)
         return segments
-
-    def _lane_thread(self, settled: bool, stream) -> _CopyThread:
-        """The copy thread of a lane, started on first use."""
-        name = "_band_thread" if settled else "_copy_thread"
-        thread = getattr(self, name)
-        if thread is None:
-            kind = "d2h" if self.gpu_to_cpu else "h2d"
-            thread = _CopyThread(
-                f"kv-copy-{kind}{'-band' if settled else ''}",
-                getattr(stream, "device", None),
-            )
-            setattr(self, name, thread)
-        return thread
-
-    def _stop_lane_threads(self) -> None:
-        for name in ("_copy_thread", "_band_thread"):
-            thread = getattr(self, name)
-            if thread is not None:
-                thread.stop()
-                setattr(self, name, None)
-
-    def _lane_error(self) -> BaseException | None:
-        for thread in (self._copy_thread, self._band_thread):
-            if thread is not None and thread.error is not None:
-                return thread.error
-        return None
 
     def _slot(self, idx: int, nbytes: int, settled: bool = False) -> torch.Tensor:
         slots = self._lane_slots[settled]
@@ -551,3 +466,185 @@ class StagedCopies:
                 st[3],
                 st[4],
             )
+
+
+class SharedCopyList:
+    """The worker's copy list (copy_list.py, VLLM_KV_OFFLOAD_COPY_LIST=1),
+    shared by its staged handlers and opened by the first staged transfer: the
+    list needs an address on the worker's device, and a transfer names its
+    device pages by pointer. Opening is retried no more once it failed."""
+
+    def __init__(
+        self,
+        cpu_tensors: list[torch.Tensor],
+        staged_refs: dict[bool, "list[list[_StagedRef | None]]"],
+    ) -> None:
+        self._cpu_tensors = cpu_tensors
+        self._staged_refs = staged_refs
+        self._opened = False
+        self._list: CopyList | None = None
+
+    def get(self, device_ptrs: DevicePointers) -> "CopyList | None":
+        if not self._opened and len(device_ptrs.ptrs):
+            from vllm.v1.kv_offload.cpu import copy_list
+
+            self._opened = True
+            try:
+                self._list = copy_list.CopyList(
+                    int(device_ptrs.ptrs[0]), self._cpu_tensors, self._staged_refs
+                )
+            except Exception:
+                logger.exception(
+                    "KV offload copy list did not open; copying through torch"
+                )
+        return self._list
+
+
+class StagedOffloadingHandler(StagedCopies, SingleDirectionOffloadingHandler):
+    """A handler whose transfers move each local page as one DMA through a
+    pinned slot (see the module docstring), on its ThreadedCopyEngine's copy
+    thread, through the worker's copy list when it has one.
+
+    `copy_lane` names its lane on the copy list: store, load, expedited or
+    band (settled stores, DevicePointers.settled)."""
+
+    def __init__(
+        self,
+        *args: Any,
+        cpu_tensors: list[torch.Tensor],
+        staged_refs: "list[list[_StagedRef | None]]",
+        copy_lane: str,
+        copy_list: SharedCopyList | None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        assert isinstance(self._engine, ThreadedCopyEngine)
+        self.gpu_to_cpu = self.device_to_cpu
+        self.cpu_tensors = cpu_tensors
+        self._staged_refs = staged_refs
+        self._swap_blocks_batch = self._engine.config.copy_fn
+        self._copy_lane = copy_lane
+        self._shared_copy_list = copy_list
+        self._settled = copy_lane == "band"
+        self._init_staged()
+
+    def transfer_async(
+        self,
+        job_id: int,
+        device_ptrs: DevicePointers,
+        cpu_spec: BlockIDsLoadStoreSpec,
+    ) -> bool:
+        if self._fatal is not None:
+            return False
+        cpu_blocks = cpu_spec.block_ids
+        items = self._staged_items(device_ptrs, cpu_blocks)
+        num_bytes = sum(plan.total_bytes * len(p) for plan, p, _ in items)
+        stream = (
+            self._stream_pool.pop() if self._stream_pool else self._engine.new_stream()
+        )
+        assert isinstance(stream, ThreadedCopyStream)
+        # Host-side wait only (engines/threaded.py). No wait for the previous
+        # transfer: the copy thread runs jobs in order and waits for each slot
+        # it reuses, and make_compute_wait below waits for every job it names.
+        if self._waits_for_compute:
+            stream.wait_for_compute()
+        shared = self._shared_copy_list
+        copies = shared.get(device_ptrs) if shared is not None else None
+        lane, settled = self._copy_lane, self._settled
+
+        def copy(torch_stream: torch.Stream) -> None:
+            if not items:
+                return
+            if copies is not None and not copies.failed:
+                try:
+                    copies.run(lane, device_ptrs, cpu_blocks)
+                    return
+                except Exception:
+                    # Through torch from now on: slower, never wrong.
+                    logger.exception(
+                        "KV offload copy list failed; copying through torch"
+                    )
+                    copies.failed = True
+            self._staged_run(items, torch_stream, settled)
+
+        stream.run(copy)
+        transfer = Transfer(
+            job_id=job_id, stream=stream, num_bytes=num_bytes, batch=_NO_BATCH
+        )
+        self._job_transfers[job_id] = transfer
+        self._transfers.append(transfer)
+        return True
+
+    def get_finished(self) -> list[TransferResult]:
+        results = super().get_finished()
+        # Staged transfers carry no descriptor batch, so none is pooled.
+        self._buffer_pool.clear()
+        return results
+
+    def make_compute_wait(self, job_ids: set[int]) -> None:
+        """Staged transfers are not chained, so every named job is waited for
+        (the base handler waits for the newest only)."""
+        for transfer in self._transfers:
+            if transfer.job_id not in job_ids:
+                continue
+            try:
+                transfer.stream.make_compute_wait()
+            except Exception:
+                logger.exception(
+                    "KV offload %s compute wait failed for job %d; "
+                    "waiting on the host",
+                    self._direction_name,
+                    transfer.job_id,
+                )
+                self.wait(job_ids)
+                return
+
+
+# The descriptor batch of a staged transfer: it has none.
+_NO_BATCH = CopyBatch(
+    src_ptrs=np.empty(0, dtype=np.uint64),
+    dst_ptrs=np.empty(0, dtype=np.uint64),
+    sizes=np.empty(0, dtype=np.uint64),
+)
+
+
+def staged_handler_factory(
+    endpoint: "CPUEndpoint",
+) -> Callable[..., SingleDirectionOffloadingHandler | None] | None:
+    """For CPUOffloadingWorker: None when staged copies do not apply (off,
+    several blocks per chunk, rows this process does not map, or a ref that
+    cannot be staged), else a function that builds the staged handler of a
+    lane from the base handler's keyword arguments, or returns None when the
+    direction's engine has no copy thread (VLLM_KV_OFFLOAD_COPY_THREAD=1)."""
+    cpu_tensors = getattr(endpoint, "cpu_tensors", None)
+    if not STAGED_COPY or endpoint.blocks_per_chunk != 1 or cpu_tensors is None:
+        return None
+    refs = {
+        device_to_cpu: staged_plans(
+            endpoint.layer_refs_per_group, endpoint.canonical_layout, device_to_cpu
+        )
+        for device_to_cpu in (True, False)
+    }
+    store_refs, load_refs = refs[True], refs[False]
+    if store_refs is None or load_refs is None:
+        return None
+    from vllm.v1.kv_offload.cpu import copy_list
+
+    shared = (
+        SharedCopyList(cpu_tensors, {True: store_refs, False: load_refs})
+        if copy_list.ENABLED
+        else None
+    )
+
+    def make(lane: str, **kwargs: Any) -> StagedOffloadingHandler | None:
+        if not isinstance(kwargs["engine"], ThreadedCopyEngine):
+            return None
+        return StagedOffloadingHandler(
+            **kwargs,
+            cpu_tensors=cpu_tensors,
+            staged_refs=refs[kwargs["device_to_cpu"]],
+            copy_lane=lane,
+            copy_list=shared,
+        )
+
+    return make

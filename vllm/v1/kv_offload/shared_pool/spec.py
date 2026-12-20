@@ -39,12 +39,14 @@ from vllm.v1.kv_offload.base import (
     CanonicalKVCaches,
     OffloadingManager,
     OffloadingMetricMetadata,
+    OffloadingParent,
 )
 from vllm.v1.kv_offload.config import OffloadingConfig
 from vllm.v1.kv_offload.cpu.common import CPUOffloadingMetrics
-from vllm.v1.kv_offload.cpu.gpu_worker import CPUOffloadingWorker
+from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
+from vllm.v1.kv_offload.cpu.worker import CPUOffloadingWorker
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.shared_pool import client as C
 from vllm.v1.kv_offload.shared_pool import protocol as P
@@ -101,6 +103,11 @@ def _file_identity(path: str) -> tuple[int, int]:
 
 
 class SharedPoolOffloadingSpec(CPUOffloadingSpec):
+    # "shared_pool" names the kvpool server, arena class and canonical rows.
+    extra_config_keys = CPUOffloadingSpec.extra_config_keys | {"shared_pool"}
+    # Canonical rows: every instance of a model class restores any other (TP=2 <-> TP=4).
+    supports_canonical_layout = True
+
     def __init__(self, config: OffloadingConfig):
         super().__init__(config)
         pool_cfg: dict[str, Any] = dict(self.extra_config.get("shared_pool") or {})
@@ -114,6 +121,14 @@ class SharedPoolOffloadingSpec(CPUOffloadingSpec):
         # Per-request timeout once attached; the attach itself has its own.
         self.timeout_sec = float(pool_cfg.get("timeout_sec", 600.0))
         self.layout_key = self._layout_key()
+        logger.info(
+            "shared pool %s: layout %s, row %d bytes (worker %d/block, canonical %d/block, "
+            "blocks/chunk %d, portable %s, replicated %s, rank %s)",
+            self.pool_name, self.layout_key, self.kv_bytes_per_chunk,
+            config.worker_kv_bytes_per_block, config.canonical_kv_bytes_per_block,
+            self.blocks_per_chunk, self._portable, self.replicated_layout,
+            config.parallel.rank,
+        )
         # Scheduler side: the arena this engine's workers mapped (from their
         # handshakes), the only one a reattach may accept.
         self._worker_arena: ArenaIdentity | None = None
@@ -140,7 +155,7 @@ class SharedPoolOffloadingSpec(CPUOffloadingSpec):
         return definitions
 
     @override
-    def _cpu_bytes_to_use(self) -> int:
+    def _cpu_bytes_to_use(self, config: OffloadingConfig) -> int:
         # Sized by the server: num_chunks comes with the attach or info reply.
         return 0
 
@@ -248,7 +263,9 @@ class SharedPoolOffloadingSpec(CPUOffloadingSpec):
         return client
 
     @override
-    def get_manager(self) -> OffloadingManager:
+    def get_manager(
+        self, offloading_parent: OffloadingParent | None = None
+    ) -> OffloadingManager:
         if not self._manager:
             attached = self._attach(C.ATTACH_TIMEOUT_SEC)
             client, reply = attached if attached is not None else (None, {})
@@ -315,7 +332,10 @@ class SharedPoolOffloadingSpec(CPUOffloadingSpec):
                 rank=0 if self.replicated_layout else self.config.parallel.rank,
                 kv_bytes_per_chunk=self.kv_bytes_per_chunk,
                 cpu_page_size=self.cpu_page_size_per_worker,
+                # The server owns the file: never unlinked here.
+                unlink_owner=False,
                 external_path=str(info["path"]),
+                registrar=self._runtime,
             )
         except (*C.UNREACHABLE, PoolServerError, RuntimeError) as exc:
             logger.warning(
@@ -344,24 +364,27 @@ class SharedPoolOffloadingSpec(CPUOffloadingSpec):
             # No rows: the scheduler side disables the pool on our handshake,
             # so this worker is never handed a transfer.
             return CPUOffloadingWorker(
-                kv_caches=kv_caches,
-                blocks_per_chunk=self.blocks_per_chunk,
-                num_cpu_chunks=0,
+                LocalCPUEndpoint(
+                    kv_caches=kv_caches,
+                    blocks_per_chunk=self.blocks_per_chunk,
+                    num_cpu_chunks=0,
+                    runtime=self._runtime,
+                )
             )
+        # Registers every row before any transfer can exist.
+        endpoint = LocalCPUEndpoint(
+            kv_caches=kv_caches,
+            blocks_per_chunk=self.blocks_per_chunk,
+            num_cpu_chunks=self.num_chunks,
+            mmap_region=mmap_region,
+            canonical_layout=self.config.canonical_layout,
+            runtime=self._runtime,
+            canonical_row_bytes_per_block=self.config.canonical_kv_bytes_per_block,
+        )
         try:
-            # Registers every row before any transfer can exist.
-            worker = CPUOffloadingWorker(
-                kv_caches=kv_caches,
-                blocks_per_chunk=self.blocks_per_chunk,
-                num_cpu_chunks=self.num_chunks,
-                mmap_region=mmap_region,
-                canonical_layout=self.config.canonical_layout,
-                canonical_row_bytes_per_block=(
-                    self.config.canonical_kv_bytes_per_block
-                ),
-            )
+            worker = CPUOffloadingWorker(endpoint)
         except Exception:
-            mmap_region.cleanup()
+            endpoint.abort_startup_cleanup()
             raise
         if current_platform.is_xpu():
             from vllm._custom_ops import _xpu_swap_blocks_batch_has_snapshot_src

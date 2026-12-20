@@ -57,6 +57,7 @@ class _ConnectorMetricName:
     RETENTION_FINISHED_REQUESTS = "vllm:kv_offload_retention_finished_requests"
     RETENTION_RESTORED_CHUNKS = "vllm:kv_offload_retention_restored_chunks"
     WRITE_BACK_EVENTS = "vllm:kv_offload_write_back_events"
+    DROPPED_CHUNKS = "vllm:kv_offload_dropped_chunks"
 
 
 # Label of RETENTION_FINISHED_REQUESTS: how much of its prompt-boundary
@@ -183,6 +184,12 @@ def get_connector_metric_definitions() -> dict[str, OffloadingMetricMetadata]:
                 "before they were copied (evict_uncopied), and so on."
             ),
             labelnames=("event",),
+        ),
+        _ConnectorMetricName.DROPPED_CHUNKS: OffloadingCounterMetadata(
+            documentation=(
+                "Number of KV offload chunks dropped because a source block "
+                "was reused before the chunk could be stored."
+            ),
         ),
     }
 

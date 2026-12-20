@@ -10,12 +10,12 @@ import pytest
 import torch
 
 from vllm.model_executor.kernels.linear import _POSSIBLE_INT8_KERNELS
-from vllm.model_executor.kernels.linear.scaled_mm import xpu as xpu_mm
-from vllm.model_executor.kernels.linear.scaled_mm.ScaledMMLinearKernel import (
-    Int8ScaledMMLinearLayerConfig,
+from vllm.model_executor.kernels.linear.int8 import xpu as xpu_mm
+from vllm.model_executor.kernels.linear.int8.base import (
+    Int8LinearLayerConfig,
 )
-from vllm.model_executor.kernels.linear.scaled_mm.triton import (
-    TritonInt8ScaledMMLinearKernel,
+from vllm.model_executor.kernels.linear.int8.triton import (
+    TritonInt8LinearKernel,
 )
 from vllm.platforms import PlatformEnum
 
@@ -41,8 +41,8 @@ def _reference(qx, weight, x_scale, weight_scale, out_dtype, bias):
     return out.to(out_dtype)
 
 
-def _config(symmetric: bool = True) -> Int8ScaledMMLinearLayerConfig:
-    return Int8ScaledMMLinearLayerConfig(
+def _config(symmetric: bool = True) -> Int8LinearLayerConfig:
+    return Int8LinearLayerConfig(
         is_static_input_scheme=False,
         is_channelwise=True,
         input_symmetric=symmetric,
@@ -85,8 +85,8 @@ def triton_calls(monkeypatch):
 def test_listed_before_triton_on_xpu():
     kernels = _POSSIBLE_INT8_KERNELS[PlatformEnum.XPU]
     assert kernels == [
-        xpu_mm.XPUInt8ScaledMMLinearKernel,
-        TritonInt8ScaledMMLinearKernel,
+        xpu_mm.XPUInt8LinearKernel,
+        TritonInt8LinearKernel,
     ]
 
 
@@ -104,20 +104,20 @@ def test_older_build_without_out_dtype_is_refused(xpu_platform):
     with torch.library._scoped_library("_xpu_C", "FRAGMENT") as lib:
         lib.define(_OLD_SCHEMA)
         assert not xpu_mm.xpu_int8_onednn_gemm_available()
-        supported, reason = xpu_mm.XPUInt8ScaledMMLinearKernel.is_supported()
+        supported, reason = xpu_mm.XPUInt8LinearKernel.is_supported()
     assert not supported
     assert "out_dtype" in reason
 
 
 def test_supported_needs_xpu_and_op(onednn_op, monkeypatch):
     monkeypatch.setattr(xpu_mm.current_platform, "is_xpu", lambda: False)
-    assert not xpu_mm.XPUInt8ScaledMMLinearKernel.is_supported()[0]
+    assert not xpu_mm.XPUInt8LinearKernel.is_supported()[0]
     monkeypatch.setattr(xpu_mm.current_platform, "is_xpu", lambda: True)
-    assert xpu_mm.XPUInt8ScaledMMLinearKernel.is_supported() == (True, None)
+    assert xpu_mm.XPUInt8LinearKernel.is_supported() == (True, None)
 
 
 def test_asymmetric_activations_stay_on_triton():
-    cls = xpu_mm.XPUInt8ScaledMMLinearKernel
+    cls = xpu_mm.XPUInt8LinearKernel
     assert cls.can_implement(_config(True))[0]
     assert not cls.can_implement(_config(False))[0]
 
@@ -135,8 +135,8 @@ def test_row_split(onednn_op, triton_calls, monkeypatch, rows, dtype):
         input_zero_point=None,
         azp_adj=None,
     )
-    kernel = xpu_mm.XPUInt8ScaledMMLinearKernel.__new__(
-        xpu_mm.XPUInt8ScaledMMLinearKernel
+    kernel = xpu_mm.XPUInt8LinearKernel.__new__(
+        xpu_mm.XPUInt8LinearKernel
     )
     kernel.config = _config()
     kernel.layer_param_names = [

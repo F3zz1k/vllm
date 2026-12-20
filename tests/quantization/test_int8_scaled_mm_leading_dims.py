@@ -11,8 +11,8 @@ a reference GEMM with the Triton kernel's 2-D contract stand in for the ops."""
 import pytest
 import torch
 
-from vllm.model_executor.kernels.linear.scaled_mm import triton as triton_mod
-from vllm.model_executor.kernels.linear.scaled_mm import xpu as xpu_mod
+from vllm.model_executor.kernels.linear.int8 import triton as triton_mod
+from vllm.model_executor.kernels.linear.int8 import xpu as xpu_mod
 
 
 def _ref_quant(x, scale=None, azp=None, symmetric=True):
@@ -59,7 +59,7 @@ def test_xpu_int8_kernel_takes_leading_dims(ref_ops, shape):
     k, n = shape[-1], 32
     w_q, w_s = _weights(n, k)
     x = torch.randn(*shape, dtype=torch.bfloat16)
-    kernel = _kernel(xpu_mod.XPUInt8ScaledMMLinearKernel, w_q, w_s)
+    kernel = _kernel(xpu_mod.XPUInt8LinearKernel, w_q, w_s)
 
     out = kernel.apply_weights(None, x)
 
@@ -72,7 +72,7 @@ def test_xpu_int8_kernel_takes_leading_dims(ref_ops, shape):
 def test_xpu_int8_kernel_two_dim_unchanged(ref_ops):
     w_q, w_s = _weights(32, 64)
     x = torch.randn(12, 64, dtype=torch.bfloat16)
-    kernel = _kernel(xpu_mod.XPUInt8ScaledMMLinearKernel, w_q, w_s)
+    kernel = _kernel(xpu_mod.XPUInt8LinearKernel, w_q, w_s)
     x_q, x_s, _ = _ref_quant(x)
     ref = _ref_scaled_mm(x_q, w_q, x_s, w_s, x.dtype)
     torch.testing.assert_close(kernel.apply_weights(None, x), ref, rtol=0, atol=0)
@@ -90,7 +90,7 @@ def test_triton_int8_kernel_takes_leading_dims(monkeypatch):
     monkeypatch.setattr(torch.ops.vllm, "int8_scaled_mm_func", _ref_func, raising=False)
     w_q, w_s = _weights(32, 64)
     x = torch.randn(3, 4, 64, dtype=torch.bfloat16)
-    kernel = _kernel(triton_mod.TritonInt8ScaledMMLinearKernel, w_q, w_s)
+    kernel = _kernel(triton_mod.TritonInt8LinearKernel, w_q, w_s)
 
     out = kernel.apply_weights(None, x)
 

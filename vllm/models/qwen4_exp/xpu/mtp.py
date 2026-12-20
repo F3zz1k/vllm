@@ -393,6 +393,17 @@ class Qwen4ExpMTP(nn.Module, SupportsPP, Qwen4ExpMixtureOfExperts):
     ) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
 
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        """Checkpoint tensors `load_weights` drops, so the loader can skip
+        shards that hold only the target's layers (upstream #74647)."""
+        if ".indexer." in name and not _uses_qsa(self.config):
+            return True
+        return not (
+            name.startswith("mtp.")
+            or name.startswith("model.language_model.embed_tokens.")
+            or any(key in name for key in ("embed_tokens", "lm_head"))
+        )
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         # The drafter receives the *full* checkpoint stream (every main layer
         # and the vision tower). Keep only what the draft model owns:

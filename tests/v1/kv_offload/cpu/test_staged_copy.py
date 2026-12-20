@@ -18,7 +18,7 @@ from vllm.v1.kv_offload.base import (
     DevicePointers,
 )
 from vllm.v1.kv_offload.cpu import staged_copy
-from vllm.v1.kv_offload.cpu.gpu_worker import SingleDirectionOffloadingHandler
+from vllm.v1.kv_offload.cpu.staged_copy import StagedOffloadingHandler
 from vllm.v1.kv_offload.cpu.staged_copy import _staged_ref
 
 _HEADS, _HEAD_BYTES, _TOKENS = 4, 64, 4
@@ -57,7 +57,7 @@ def _ptrs(gpu: torch.Tensor, gpu_ids, group_sizes, settled=False) -> DevicePoint
 def _handler(gpu, cpu, mappings, gpu_to_cpu):
     """A handler with only the staged-copy state (the constructor insists on
     a device tensor). `gpu` is kept for _run, which resolves its pointers."""
-    h = object.__new__(SingleDirectionOffloadingHandler)
+    h = object.__new__(StagedOffloadingHandler)
     refs = [
         [CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=m.local_page_size_bytes, mapping=m)]
         for m in mappings

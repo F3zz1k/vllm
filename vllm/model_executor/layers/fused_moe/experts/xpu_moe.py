@@ -689,8 +689,7 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         self._prepacked_impl: XpuFusedMoe | None = None
         self._layer: RoutedExperts | None = None
         self._lora_ones = torch.empty(0)
-        is_xe2_or_xe3 = torch.ops._xpu_C.is_xe2_arch() or torch.ops._xpu_C.is_xe3_arch()
-        self._expects_unquantized_inputs = is_xe2_or_xe3
+        self._expects_unquantized_inputs = self._uses_unquantized_inputs()
         self.ep_contract = ep_ids_contract_for(moe_config)
         # VLLM_XPU_MOE_COMBINE: "split" is the stock sum (see envs.py).
         self.combine_mode: str = envs.VLLM_XPU_MOE_COMBINE
@@ -700,6 +699,10 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             PlacementTrace(trace, moe_config.ep_rank) if trace else None
         )
 
+    @staticmethod
+    def _uses_unquantized_inputs() -> bool:
+        return torch.ops._xpu_C.is_xe2_arch() or torch.ops._xpu_C.is_xe3_arch()
+
     @property
     def expects_unquantized_inputs(self) -> bool:
         return self._expects_unquantized_inputs
@@ -707,6 +710,10 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
     @staticmethod
     def activation_format() -> mk.FusedMoEActivationFormat:
         return mk.FusedMoEActivationFormat.Standard
+
+    @staticmethod
+    def _supports_expert_bias() -> bool:
+        return True
 
     @staticmethod
     def _supports_current_device() -> bool:
@@ -1343,16 +1350,12 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 f"XPU MoE LoRA needs VLLM_XPU_MOE_COMBINE=split, not "
                 f"{self.combine_mode}."
             )
-        return self._lora_hooks(
-            ctx, hidden_states, w1, w2, topk_weights, topk_ids, expert_map
-        )
+        return self._lora_hooks(ctx, hidden_states, topk_weights, topk_ids, expert_map)
 
     def _lora_hooks(
         self,
         ctx: MoELoRAContext,
         hidden_states: torch.Tensor,
-        w1: torch.Tensor,
-        w2: torch.Tensor,
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         expert_map: torch.Tensor | None,
@@ -1364,11 +1367,22 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         row (-1 for skipped pairs), so the LoRA kernels read and accumulate
         into those rows directly.
         """
+        impl = self.fused_moe_impl
+        assert impl is not None
         num_tokens, top_k = topk_ids.shape
-        # XpuFusedMoe stores bf16 weights as [E, K, N]; the LoRA config
-        # lookup expects the loaded [E, N, K] shapes.
-        w1 = w1.transpose(-1, -2)
-        w2 = w2.transpose(-1, -2)
+        # The LoRA config lookup only reads the logical [E, N, K] shapes. The
+        # stored weights cannot provide them for every recipe (XpuFusedMoe
+        # relayouts bf16 to [E, K, N]; int4 is packed), so pass shape-only
+        # meta tensors. They allocate no memory, and the real weights held by
+        # fused_moe_impl are untouched.
+        inter_size = impl.inter_size * impl.inter_size_scale
+        hidden_size = hidden_states.shape[-1]
+        w1_shape = torch.empty(
+            (ctx.local_num_experts, 2 * impl.inter_size, hidden_size), device="meta"
+        )
+        w2_shape = torch.empty(
+            (ctx.local_num_experts, hidden_size, inter_size), device="meta"
+        )
         # moe_gather applies the routing weights to base and LoRA outputs.
         if self._lora_ones.shape[0] < num_tokens:
             self._lora_ones = torch.ones_like(topk_weights)
@@ -1384,8 +1398,8 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 topk_ids=topk_ids,
                 topk_weights=unweighted,
                 expert_map=expert_map,
-                w1=w1,
-                w2=w2,
+                w1=w1_shape,
+                w2=w2_shape,
                 num_tokens=num_tokens,
                 top_k_num=top_k,
                 row_map=row_map.view(-1),
@@ -1409,8 +1423,8 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 num_tokens_post_padded_lora=num_tokens_post_padded,
                 token_lora_mapping=token_lora_map,
                 num_tokens=num_tokens,
-                w1=w1,
-                w2=w2,
+                w1=w1_shape,
+                w2=w2_shape,
                 top_k_num=top_k,
                 row_map=row_map.view(-1),
             )
@@ -1419,10 +1433,6 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
 
 
 class XPUExpertsFp8(XPUExperts):
-    @staticmethod
-    def supports_lora() -> bool:
-        return False
-
     def __init__(
         self,
         moe_config: FusedMoEConfig,
@@ -1450,6 +1460,10 @@ class XPUExpertsFp8(XPUExperts):
 
 
 class XPUExpertsMxFp8(XPUExpertsFp8):
+    @staticmethod
+    def supports_lora() -> bool:
+        return False
+
     def __init__(
         self,
         moe_config: FusedMoEConfig,
@@ -1478,10 +1492,6 @@ class XPUExpertsMxFp8(XPUExpertsFp8):
 
 
 class XPUExpertsBlockFp8(XPUExperts):
-    @staticmethod
-    def supports_lora() -> bool:
-        return False
-
     def __init__(
         self,
         moe_config: FusedMoEConfig,
@@ -1519,10 +1529,6 @@ class XPUExpertsWNA16(XPUExperts):
     Pairs with `INCXPULinearMethod` for the linear layers; together they
     cover full-attn + MoE on Intel XPU end-to-end without IPEX.
     """
-
-    @staticmethod
-    def supports_lora() -> bool:
-        return False
 
     def __init__(
         self,
@@ -1591,6 +1597,11 @@ class XPUExpertsW4A8Int(XPUExpertsWNA16):
     impl_apply_kwargs = {"w4a8": True}
 
     @staticmethod
+    def supports_lora() -> bool:
+        # The W4A8 grouped GEMM takes no LoRA hooks (see _lora_apply_hooks).
+        return False
+
+    @staticmethod
     def _supports_current_device() -> bool:
         return xpu_w4a8_moe_available()
 
@@ -1629,6 +1640,31 @@ class XPUExpertsW4A8Int(XPUExpertsWNA16):
 
 
 class XPUExpertsMxFp4(XPUExperts):
+    @classmethod
+    def activation_key(cls) -> QuantKey | None:
+        return None if cls._uses_unquantized_inputs() else kMxfp4Dynamic
+
+    @staticmethod
+    def prepare_mxfp4_weights(
+        layer: torch.nn.Module,
+        w13_weight: torch.Tensor,
+        w2_weight: torch.Tensor,
+        w13_weight_scale: torch.Tensor,
+        w2_weight_scale: torch.Tensor,
+        w13_bias: torch.Tensor | None,
+        w2_bias: torch.Tensor | None,
+        activation_key: QuantKey | None,
+    ) -> mk.Mxfp4MoEWeights:
+        # The XPU kernels read the checkpoint layout.
+        return (
+            w13_weight,
+            w2_weight,
+            w13_weight_scale,
+            w2_weight_scale,
+            w13_bias,
+            w2_bias,
+        )
+
     def __init__(
         self,
         moe_config: FusedMoEConfig,
@@ -1666,8 +1702,8 @@ class XPUExpertsMxFp4(XPUExperts):
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,
     ) -> bool:
-        SUPPORTED_W_A = [
-            (kMxfp4Static, None),
-            (kMxfp4Static, kMxfp4Dynamic),
-        ]
-        return (weight_key, activation_key) in SUPPORTED_W_A
+        return (
+            current_platform.is_xpu()
+            and weight_key == kMxfp4Static
+            and activation_key == XPUExpertsMxFp4.activation_key()
+        )

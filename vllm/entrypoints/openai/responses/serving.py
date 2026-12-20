@@ -7,7 +7,7 @@ from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack
 from http import HTTPStatus
-from typing import Any, Final, cast
+from typing import Any, cast
 
 from fastapi import Request
 from openai.types.responses import (
@@ -86,9 +86,6 @@ from vllm.lora.request import LoRARequest
 from vllm.outputs import CompletionOutput
 from vllm.parser import Parser, ParserManager
 from vllm.renderers import TokenizeParams
-from vllm.renderers.chat_utils import (
-    ChatTemplateContentFormatOption,
-)
 from vllm.renderers.online_renderer import (
     OnlineRenderer,
     ResponsesPreviousMessages,
@@ -110,20 +107,16 @@ class OpenAIServingResponses(GenerateBaseServing):
         online_renderer: OnlineRenderer,
         *,
         request_logger: RequestLogger | None,
-        chat_template: str | None,
-        chat_template_content_format: ChatTemplateContentFormatOption,
         return_tokens_as_token_ids: bool = False,
         reasoning_parser: str = "",
         enable_auto_tools: bool = False,
         tool_parser: str | None = None,
         tool_strict_level: str | None = None,
-        tool_call_lossless_args: bool = False,
         tool_server: ToolServer | None = None,
         enable_prompt_tokens_details: bool = False,
         enable_force_include_usage: bool = False,
         enable_per_request_metrics: bool = False,
         enable_log_outputs: bool = False,
-        default_chat_template_kwargs: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(
             engine_client=engine_client,
@@ -133,10 +126,6 @@ class OpenAIServingResponses(GenerateBaseServing):
         )
 
         self.online_renderer = online_renderer
-        self.chat_template = chat_template
-        self.tool_call_lossless_args = tool_call_lossless_args
-        self.chat_template_content_format: Final = chat_template_content_format
-        self.chat_template_kwargs = default_chat_template_kwargs or {}
         self.enable_log_outputs = enable_log_outputs
 
         # Set up the unified parser - either a unified parser or fall back to
@@ -204,19 +193,6 @@ class OpenAIServingResponses(GenerateBaseServing):
 
         self.tool_server = tool_server
 
-    def _effective_chat_template_kwargs(
-        self, request: ResponsesRequest
-    ) -> dict[str, Any]:
-        return (
-            request.build_chat_params(
-                self.chat_template,
-                self.chat_template_content_format,
-                self.online_renderer.reasoning_effort_map,
-            )
-            .with_defaults(self.chat_template_kwargs)
-            .chat_template_kwargs
-        )
-
     def _make_response_parser(
         self,
         request: ResponsesRequest,
@@ -230,9 +206,7 @@ class OpenAIServingResponses(GenerateBaseServing):
             request.tools,
             chat_template_kwargs=chat_template_kwargs,
             model_config=self.model_config,
-            **Parser.lossless_args_kwargs(
-                self.tool_call_lossless_args, self.chat_template
-            ),
+            **self.online_renderer.lossless_args_kwargs(None),
         )
 
     def _validate_generator_input(
@@ -342,9 +316,6 @@ class OpenAIServingResponses(GenerateBaseServing):
         maybe_template_error = self.online_renderer.validate_chat_template(
             request_chat_template=None,
             chat_template_kwargs=request.chat_template_kwargs,
-            trust_request_chat_template=(
-                self.online_renderer.trust_request_chat_template
-            ),
         )
         if maybe_template_error is not None:
             return maybe_template_error
@@ -448,7 +419,9 @@ class OpenAIServingResponses(GenerateBaseServing):
             session_id = self._get_session_id(request, raw_request)
             data_parallel_rank = self._get_data_parallel_rank(raw_request)
 
-            chat_template_kwargs = self._effective_chat_template_kwargs(request)
+            chat_template_kwargs = self.online_renderer.effective_chat_template_kwargs(
+                request
+            )
             response_parser = self._make_response_parser(
                 request, tokenizer, chat_template_kwargs
             )
@@ -480,8 +453,6 @@ class OpenAIServingResponses(GenerateBaseServing):
                         request=request,
                         response_parser=response_parser,
                         available_tools=available_tools,
-                        chat_template=self.chat_template,
-                        chat_template_content_format=self.chat_template_content_format,
                         enable_auto_tools=self.enable_auto_tools,
                     )
                 else:
@@ -739,8 +710,8 @@ class OpenAIServingResponses(GenerateBaseServing):
                     max_model_len,
                     context.request.max_output_tokens,
                     self._extract_prompt_len(engine_input),
-                    self.default_sampling_params,  # type: ignore
-                    self.override_max_tokens,  # type: ignore
+                    self.default_sampling_params,
+                    self.override_max_tokens,
                     truncate_prompt_tokens=(
                         -1 if context.request.truncation != "disabled" else None
                     ),

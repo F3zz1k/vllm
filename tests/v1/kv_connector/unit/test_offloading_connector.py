@@ -10,6 +10,7 @@ import pytest
 import torch
 import zmq
 from tqdm import tqdm
+from transformers import Qwen3MoeConfig
 
 from vllm import LLM, SamplingParams, TokensPrompt
 from vllm.config import KVEventsConfig, KVTransferConfig
@@ -19,11 +20,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
 )
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
-from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.kv_offload.cpu.common import CPUOffloadingMetrics
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
-from vllm.v1.metrics.reader import Gauge
+from vllm.v1.metrics.reader import Counter, Gauge
 
 # The offloaded block size must stay a whole number of GPU blocks.
 CPU_BLOCK_SIZES: int
@@ -417,95 +417,99 @@ def test_cpu_offloading_sliding_window_partial_chunk() -> None:
         del llm
 
 
-@pytest.fixture
-def _b70_mamba_physical_stride(monkeypatch):
-    # vllm#64140 rides this line behind B70_OFFLOAD_MAMBA_PHYSICAL_STRIDE.
-    monkeypatch.setenv("B70_OFFLOAD_MAMBA_PHYSICAL_STRIDE", "1")
-
-
-@pytest.mark.usefixtures("_b70_mamba_physical_stride")
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
-def test_mamba_packed_layout_cpu_reload(
-    vllm_runner, monkeypatch, enable_pickle
-) -> None:
-    """A real CPU hit must preserve Mamba output probabilities in BLHNC."""
-    monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", "BLHNC")
-    config = KVTransferConfig(
-        kv_connector="OffloadingConnector",
-        kv_role="kv_both",
-        kv_connector_extra_config={"cpu_bytes_to_use": 32 << 20, "block_size": 16},
+def _offload_bytes(llm: LLM, name: str) -> int:
+    return sum(
+        metric.value
+        for metric in llm.get_metrics()
+        if isinstance(metric, Counter) and metric.name == name
     )
-    with vllm_runner(
-        "state-spaces/mamba-130m-hf",
-        revision="1e76775f628fbf1350fbe4dbb3d971ba64af25a1",
-        dtype="float32",
-        mamba_cache_dtype="float32",
-        mamba_ssm_cache_dtype="float32",
-        max_model_len=128,
-        max_num_batched_tokens=128,
-        max_num_seqs=1,
-        num_gpu_blocks_override=32,
-        gpu_memory_utilization=(4 << 30)
-        / torch.cuda.get_device_properties(0).total_memory,
-        enforce_eager=True,
-        enable_chunked_prefill=True,
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+@pytest.mark.parametrize("prompt_start", [0, 1024])
+def test_cpu_offloading_restores_original_routing_records(
+    prompt_start, tmp_path, monkeypatch
+):
+    """A prefix evicted from the GPU is restored from the CPU tier, with its
+    original routed experts when the request returns them (start 0)."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    config = Qwen3MoeConfig(
+        vocab_size=256,
+        hidden_size=256,
+        intermediate_size=512,
+        moe_intermediate_size=256,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=64,
+        num_experts=8,
+        num_experts_per_tok=2,
+        max_position_embeddings=4096,
+        bos_token_id=1,
+        eos_token_id=2,
+        tie_word_embeddings=False,
+    )
+    config.architectures = ["Qwen3MoeForCausalLM"]
+    config.save_pretrained(tmp_path)
+    llm = LLM(
+        model=str(tmp_path),
+        load_format="dummy",
+        skip_tokenizer_init=True,
+        dtype="bfloat16",
+        max_model_len=1408,
+        max_num_batched_tokens=256,
+        max_num_seqs=4,
         enable_prefix_caching=True,
-        disable_hybrid_kv_cache_manager=False,
-        disable_log_stats=False,
+        enable_return_routed_experts=True,
+        enforce_eager=True,
+        gpu_memory_utilization=0.1,
+        num_gpu_blocks_override=96,
         block_size=16,
-        kv_transfer_config=config,
-    ) as runner:
-        llm = runner.llm
-
-        def cache_layout(worker):
-            groups = worker.model_runner.kv_cache_config.kv_cache_groups
-            assert groups and all(
-                isinstance(spec, MambaSpec)
-                for group in groups
-                for spec in group.distinct_specs
-            )
-            return worker.vllm_config.cache_config.kv_cache_layout
-
-        assert llm.collective_rpc(cache_layout) == ["BLHNC"]
-
-        def transfer_bytes(name: str) -> int:
-            return sum(m.value for m in llm.get_metrics() if m.name == name)
-
-        store_metric = "vllm:kv_offload_store_bytes"
-        load_metric = "vllm:kv_offload_load_bytes"
-        stored_before = transfer_bytes(store_metric)
-        loaded_before = transfer_bytes(load_metric)
-        prompt = TokensPrompt(
-            prompt_token_ids=llm.get_tokenizer().encode(
-                "The cat sat on the mat. " * 20
-            )[:65]
+        disable_log_stats=False,
+        async_scheduling=True,
+        moe_backend="triton",
+        attention_config={"backend": "TRITON_ATTN"},
+        seed=0,
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="OffloadingConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"cpu_bytes_to_use": 128 << 20},
+        ),
+    )
+    try:
+        params = SamplingParams(
+            temperature=0, max_tokens=8, ignore_eos=True, detokenize=False
         )
-        params = SamplingParams(temperature=0, max_tokens=8, logprobs=5)
-        cold = llm.generate([prompt], params, use_tqdm=False)[0]
-        assert cold.num_cached_tokens == 0
-        _wait_for_prefix_cache_reset(llm, reset_connector=False)
-        assert transfer_bytes(store_metric) > stored_before
-        assert transfer_bytes(load_metric) == loaded_before
-        restored = llm.generate([prompt], params, use_tqdm=False)[0]
-        assert transfer_bytes(load_metric) > loaded_before
-        assert restored.num_cached_tokens == 64
-        reference, replay = cold.outputs[0], restored.outputs[0]
-        assert replay.token_ids == reference.token_ids
-        assert reference.logprobs is not None and replay.logprobs is not None
-        reference_probs = [
-            p[token].logprob
-            for token, p in zip(reference.token_ids, reference.logprobs, strict=True)
+        prompt = TokensPrompt(prompt_token_ids=[16 + i % 32 for i in range(1025)])
+        original = llm.generate([prompt], params, use_tqdm=False)[0].outputs[0]
+        assert original.routed_experts is not None
+        assert original.routed_experts.shape == (1032, 2, 2)
+        # Four unrelated prefixes exceed the 96 GPU blocks but fit in the CPU tier.
+        pressure = [
+            TokensPrompt(prompt_token_ids=[48 + j * 32 + i % 32 for i in range(1025)])
+            for j in range(4)
         ]
-        replay_probs = [
-            p[token].logprob
-            for token, p in zip(replay.token_ids, replay.logprobs, strict=True)
-        ]
-        torch.testing.assert_close(
-            torch.tensor(replay_probs),
-            torch.tensor(reference_probs),
-            rtol=1.3e-6,
-            atol=1e-5,
+        llm.generate(pressure, params, use_tqdm=False)
+
+        loaded = _offload_bytes(llm, "vllm:kv_offload_load_bytes")
+        params = SamplingParams(
+            temperature=0,
+            max_tokens=8,
+            ignore_eos=True,
+            detokenize=False,
+            routed_experts_prompt_start=prompt_start,
         )
+        restored = llm.generate([prompt], params, use_tqdm=False)[0].outputs[0]
+        assert _offload_bytes(llm, "vllm:kv_offload_load_bytes") > loaded
+        assert restored.routed_experts is not None
+        assert (
+            restored.routed_experts[: 1024 - prompt_start].tobytes()
+            == original.routed_experts[prompt_start:1024].tobytes()
+        )
+    finally:
+        llm.llm_engine.engine_core.shutdown()
+
+
 class _OlderMetricSpec(CPUOffloadingSpec):
     """Simulate a manager that reports a newer metric than its spec declares."""
 
@@ -665,6 +669,57 @@ def test_cpu_offloading_metrics(caplog_vllm) -> None:
         assert load_size_count == dep_load_size
     finally:
         del llm
+
+
+def test_cpu_offloading_rejects_unknown_extra_config(monkeypatch, vllm_runner) -> None:
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    with (
+        pytest.raises(ValueError, match="CPUOffloadingSpec: unknown_option"),
+        vllm_runner(
+            "facebook/opt-125m",
+            max_model_len=128,
+            gpu_memory_utilization=0.2,
+            enforce_eager=True,
+            enable_prefix_caching=True,
+            kv_transfer_config=KVTransferConfig(
+                kv_connector="OffloadingConnector",
+                kv_role="kv_both",
+                kv_connector_extra_config={
+                    "cpu_bytes_to_use": 16 << 20,
+                    "unknown_option": True,
+                },
+            ),
+        ),
+    ):
+        pass
+
+
+def test_fs_offloading_rejects_canonical_layout(
+    monkeypatch, vllm_runner, tmp_path
+) -> None:
+    """Direct storage writes each rank's local pages into files shared by all
+    ranks under canonical_layout, so the engine must refuse it at startup."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    with (
+        pytest.raises(ValueError, match="canonical_layout.*FSOffloadingSpec"),
+        vllm_runner(
+            "facebook/opt-125m",
+            max_model_len=128,
+            gpu_memory_utilization=0.2,
+            enforce_eager=True,
+            enable_prefix_caching=True,
+            kv_transfer_config=KVTransferConfig(
+                kv_connector="OffloadingConnector",
+                kv_role="kv_both",
+                kv_connector_extra_config={
+                    "spec_name": "FSOffloadingSpec",
+                    "root_dir": str(tmp_path),
+                    "canonical_layout": True,
+                },
+            ),
+        ),
+    ):
+        pass
 
 
 @pytest.mark.parametrize("multiprocessing", [True, False])
@@ -891,6 +946,99 @@ def test_mamba_cpu_offload_boundary(model: str, block_size: int, tp_size: int):
 
     finally:
         del llm
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(),
+    reason="Qwen GDN CPU offload test requires CUDA or ROCm",
+)
+@pytest.mark.parametrize("async_scheduling", [False, True], ids=["sync", "async"])
+def test_gdn_cpu_offload_decode_checkpoint(vllm_runner, monkeypatch, async_scheduling):
+    """A finished decode checkpoint resumes identically from CPU and GPU."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    transfer = KVTransferConfig(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "cpu_bytes_to_use": 64 << 20,
+            "offload_prompt_only": False,
+        },
+    )
+    with vllm_runner(
+        "vllm-project/Qwen3.5-0.8B-text-only",
+        max_model_len=2048,
+        max_num_batched_tokens=1024,
+        kv_cache_memory_bytes=512 << 20,
+        enable_prefix_caching=True,
+        prefix_cache_retention_interval=0,
+        enable_chunked_prefill=True,
+        async_scheduling=async_scheduling,
+        enforce_eager=True,
+        disable_log_stats=False,
+        enable_flashinfer_autotune=False,
+        gdn_prefill_backend="triton",
+        kv_transfer_config=transfer,
+    ) as runner:
+        llm = runner.llm
+        engine = llm.llm_engine
+        engine_core = engine.engine_core.engine_core
+        block = engine.vllm_config.cache_config.mamba_block_size
+        assert block is not None
+        tokenizer = llm.get_tokenizer()
+        text = (
+            "Write a list of numbers, one per line, starting at 1. "
+            "Continue until instructed to stop.\n"
+        )
+        prompt_ids = tokenizer.encode(text * (block // 10 + 1))[: block + 4]
+        suffix = tokenizer.encode("\nContinue the sequence.\n")
+
+        def generate(ids, max_tokens):
+            [output] = llm.generate(
+                [TokensPrompt(prompt_token_ids=ids)],
+                SamplingParams(max_tokens=max_tokens, temperature=0, ignore_eos=True),
+                use_tqdm=False,
+            )
+            return output
+
+        def drain_stores():
+            deadline = time.monotonic() + _RESET_CACHE_TIMEOUT
+            while engine_core.scheduler.has_requests() or engine_core.batch_queue:
+                assert time.monotonic() < deadline, "CPU offload did not drain"
+                engine.step()
+
+        def counter(name):
+            return sum(
+                metric.value
+                for metric in llm.get_metrics()
+                if isinstance(metric, Counter)
+                and metric.name.removesuffix("_total") == name
+            )
+
+        before_store = counter("vllm:kv_offload_store_bytes")
+        producer = generate(prompt_ids, block + 8)
+        drain_stores()
+        store_bytes = counter("vllm:kv_offload_store_bytes") - before_store
+        assert llm.reset_prefix_cache(reset_connector=False)
+        followup = [*prompt_ids, *producer.outputs[0].token_ids, *suffix]
+        before_hits = counter("vllm:external_prefix_cache_hits")
+        cpu = generate(followup, 8)
+        external = counter("vllm:external_prefix_cache_hits") - before_hits
+        print(
+            f"block={block} external={external} store_bytes={store_bytes} "
+            f"tokens={cpu.outputs[0].token_ids} text={cpu.outputs[0].text!r}"
+        )
+        assert cpu.num_cached_tokens == external == 2 * block
+
+        drain_stores()
+        assert llm.reset_prefix_cache(reset_connector=True)
+        repeat_producer = generate(prompt_ids, block + 8)
+        assert repeat_producer.outputs[0].token_ids == producer.outputs[0].token_ids
+        drain_stores()
+        before_hits = counter("vllm:external_prefix_cache_hits")
+        gpu = generate(followup, 8)
+        assert gpu.num_cached_tokens == 2 * block
+        assert counter("vllm:external_prefix_cache_hits") == before_hits
+        assert cpu.outputs[0].token_ids == gpu.outputs[0].token_ids
 
 
 def _poll_until(condition, timeout_s: float, what: str) -> None:

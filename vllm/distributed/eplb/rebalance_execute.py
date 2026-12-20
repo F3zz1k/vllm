@@ -18,7 +18,6 @@ from vllm.distributed.eplb.eplb_communicator import EplbCommunicator
 from vllm.distributed.eplb.eplb_utils import CpuGpuEvent, device_stream
 from vllm.distributed.eplb.expert_weights import (
     ExpertWeight,
-    new_expert_buffer,
     notify_rows_written,
 )
 from vllm.distributed.eplb.migration_scheduler import (
@@ -849,25 +848,21 @@ def rearrange_expert_weights_inplace(
     ep_rank = ep_group.rank()
     assert num_physical_experts == ep_size * num_local_physical_experts
 
-    first_layer_weights = list(expert_weights[0])
-
     if is_profile:
         if communicator.needs_profile_buffer_reservation:
-            # Reserve NCCL communication buffers via a dummy all_gather.
-            # Backends that pre-allocate their own transfer buffers
-            # skip this to avoid the extra memory spike during profiling.
-            # As many rows as the transfer buffer: a bounded rearrangement
-            # never sends more at once.
+            # Reserve NCCL communication buffers via a dummy all_gather,
+            # reusing the pre-allocated expert_buffer to avoid a duplicate
+            # full-layer allocation during profiling. Backends that
+            # pre-allocate their own transfer buffers skip this. As many rows
+            # as the transfer buffer: a bounded rearrangement never sends more
+            # at once.
             num_rows = min(expert_buffer[0].shape[0], num_local_physical_experts)
             profile_buffer: list[torch.Tensor] = [
-                new_expert_buffer(w)
-                if num_rows == num_local_physical_experts
-                else torch.empty_like(w[:num_rows])
-                for w in first_layer_weights
+                buffer[:num_rows] for buffer in expert_buffer
             ]
             for weight, buffer in zip(expert_weights[0], profile_buffer):
                 dummy_recv_buffer = [buffer for _ in range(ep_size)]
-                torch.distributed.barrier()
+                torch.distributed.barrier(group=ep_group)
                 all_gather(
                     dummy_recv_buffer,
                     weight[:num_rows] if isinstance(weight, torch.Tensor) else buffer,

@@ -38,7 +38,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 # Version of the canonical byte format; bump on any layout change
-CANONICAL_FORMAT_VERSION = 1
+CANONICAL_FORMAT_VERSION = 2
 
 
 def canonical_format_id(kv_cache_layout: str) -> str:
@@ -316,7 +316,7 @@ def mamba_state_runs(
         or is_conv_state_dim_first()
     ):
         return None
-    conv = derive_mamba_conv_split(spec, tp_size, require_dim_first=False)
+    conv = derive_mamba_conv_split(spec, require_dim_first=False)
     conv_bytes, ssm_bytes = conv.ssm_sizes
     row_bytes = conv.local_conv_dim * conv.conv_dtype_size
     runs: list[CopyRun] = []

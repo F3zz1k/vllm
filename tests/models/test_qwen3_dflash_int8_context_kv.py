@@ -14,7 +14,7 @@ import pytest
 import torch
 from torch import nn
 
-from vllm.model_executor.kernels.linear.scaled_mm import xpu as xpu_mm
+from vllm.model_executor.kernels.linear.int8 import xpu as xpu_mm
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import QKVParallelLinear
 from vllm.model_executor.layers.quantization.compressed_tensors import (
@@ -103,13 +103,13 @@ def xpu_int8_kernel(monkeypatch):
     monkeypatch.setattr(xpu_mm, "triton_scaled_mm", triton)
 
     def make_kernel(**kwargs):
-        config = xpu_mm.Int8ScaledMMLinearLayerConfig(
+        config = xpu_mm.Int8LinearLayerConfig(
             is_channelwise=kwargs["is_channelwise"],
             is_static_input_scheme=kwargs["is_static_input_scheme"],
             input_symmetric=kwargs["input_symmetric"],
             is_fused_module=kwargs.get("is_fused_module", False),
         )
-        return xpu_mm.XPUInt8ScaledMMLinearKernel(
+        return xpu_mm.XPUInt8LinearKernel(
             config,
             layer_param_names=[
                 "weight",

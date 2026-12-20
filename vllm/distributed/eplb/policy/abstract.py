@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 
@@ -34,13 +34,29 @@ class EplbStats:
     """
     Number of GPUs.
     """
-    tier_only: bool = False
+    # Keyword-only, so that subclasses may add positional planning inputs.
+    tier_only: bool = field(default=False, kw_only=True)
     """A tier pass: the placement of experts on ranks stays, the layers
     choose the tiers of their slots from the window
     (`EPLBConfig.tier_interval`). The policy is not called for it."""
 
 
+@dataclass(slots=True)
+class PhasedEplbStats(EplbStats):
+    """`EplbStats` with the load of the prefill-carrying steps apart."""
+
+    prefill_expert_load_window: torch.Tensor
+    """The part of `global_expert_load_window` recorded in steps that scheduled
+    prefill tokens on the recording rank; same shape, on CPU."""
+
+
 class AbstractEplbPolicy(ABC):
+    needs_prefill_load: bool = False
+    """Plan from `PhasedEplbStats` (synchronous and async rearrangements)."""
+    gates_itself: bool = False
+    """The policy returns the old map when moving is not worth it, so no
+    platform gate is applied on top."""
+
     @abstractmethod
     def rebalance_experts(
         self,

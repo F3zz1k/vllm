@@ -333,7 +333,7 @@ def test_merged_gates_vs_onednn_device(m):
     Prints how many elements differ; asserts at most one bf16 ulp. If none
     differ at every row count, =2 is bit-equal there and can be called
     tier 1."""
-    from vllm.model_executor.kernels.linear.scaled_mm.xpu import (
+    from vllm.model_executor.kernels.linear.int8.xpu import (
         _xpu_int8_scaled_mm_func,
     )
     from vllm.model_executor.layers.fused_moe.xpu_moe_entry import gates_mm

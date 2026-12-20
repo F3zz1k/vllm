@@ -81,7 +81,7 @@ from vllm.utils.torch_utils import direct_register_custom_op, eager_bypass_custo
 
 from ..nvidia.ops.hc import (
     grouped_gemma_rmsnorm,
-    hc_combine,
+    hc_combine as _hc_combine_any,
     hc_combine_norm,
     hc_gate_mix,
     hc_silu,
@@ -261,6 +261,17 @@ def _hc_combine_and_mix_fake(
         hidden, norm_weight, down_weight, up_weight, eps, hc, lowrank
     )
     return hidden.new_empty(hidden.shape), block_input, new_injection
+
+
+def hc_combine(
+    hidden: torch.Tensor,
+    block_output: torch.Tensor,
+    injection: torch.Tensor,
+    hc: int,
+) -> torch.Tensor:
+    # The shared kernel takes a tensor or a GatedSharedMoEOutput; a custom op
+    # schema needs plain tensors, and this path only ever passes a tensor.
+    return _hc_combine_any(hidden, block_output, injection, hc)
 
 
 def _hc_combine_fake(
@@ -446,7 +457,7 @@ def hc_up_mix_q(
     Triton and ``fused`` is set, one kernel runs both: 1 the first fused kernel
     (``hc_gemm.int8_up_mix``), 3 the fast one (``hc_gemm.int8_up_mix_fast``);
     0 keeps the GEMM and the gated mix apart."""
-    from vllm.model_executor.kernels.linear.scaled_mm import xpu as xpu_mm
+    from vllm.model_executor.kernels.linear.int8 import xpu as xpu_mm
 
     rows = q.shape[0]
     triton_rows = (
@@ -631,18 +642,14 @@ def _up_int8_kernel(layer: nn.Module) -> tuple[int, object] | str:
     per token, symmetric and dynamic, then runs a Triton INT8 GEMM (``gemm`` as
     in ``hc_up_mix_q``); else why the fold does not apply. The kernel's
     ``_get_layer_params`` gives the ``[K, N]`` weight and its scales."""
-    from vllm.model_executor.kernels.linear.scaled_mm.triton import (
-        TritonInt8ScaledMMLinearKernel,
-    )
-    from vllm.model_executor.kernels.linear.scaled_mm.xpu import (
-        XPUInt8ScaledMMLinearKernel,
-    )
+    from vllm.model_executor.kernels.linear.int8.triton import TritonInt8LinearKernel
+    from vllm.model_executor.kernels.linear.int8.xpu import XPUInt8LinearKernel
 
     method = layer.quant_method
     kernel = getattr(getattr(layer, "scheme", None), "kernel", None) or getattr(
         method, "int8_linear", None
     )
-    if not isinstance(kernel, TritonInt8ScaledMMLinearKernel):
+    if not isinstance(kernel, TritonInt8LinearKernel):
         return f"up linear kernel {type(kernel).__name__}"
     w_q, w_s, i_s, i_zp, azp_adj = kernel._get_layer_params(layer)
     if i_s is not None or i_zp is not None or azp_adj is not None:
@@ -651,7 +658,7 @@ def _up_int8_kernel(layer: nn.Module) -> tuple[int, object] | str:
         return "bias"
     if w_q.dtype != torch.int8 or w_s.numel() not in (1, w_q.shape[1]):
         return f"weight {w_q.dtype}, scale {tuple(w_s.shape)}"
-    gemm = 1 if isinstance(kernel, XPUInt8ScaledMMLinearKernel) else 0
+    gemm = 1 if isinstance(kernel, XPUInt8LinearKernel) else 0
     return gemm, kernel
 
 

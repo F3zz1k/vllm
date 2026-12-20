@@ -6,7 +6,7 @@ subprocess under the Triton interpreter).
 One MoE layer of the engine's own code: MoERunner.forward, the real
 SharedExperts around a real Qwen3MoeMLP (gate_up, SiLU-and-mul, down, the
 sigmoid expert gate), the router gate, and XPUExpertsW4A8Int.apply; the
-INT8 linears are the engine's XPUInt8ScaledMMLinearKernel / Triton kernel
+INT8 linears are the engine's XPUInt8LinearKernel / Triton kernel
 (Triton GEMM interpreted). Stand-ins: the per-token int8 quant op (one
 function, counted), the router's softmax top-k, and the vllm-xpu-kernels
 W4A8 apply (int8 rows -> per-expert int8 GEMM, the gather's weighted fp32
@@ -102,8 +102,8 @@ def main() -> None:
         os.environ.pop(k, None)
 
     import vllm._custom_ops as ops
-    from vllm.model_executor.kernels.linear.scaled_mm import triton as ktriton
-    from vllm.model_executor.kernels.linear.scaled_mm import xpu as kxpu
+    from vllm.model_executor.kernels.linear.int8 import triton as ktriton
+    from vllm.model_executor.kernels.linear.int8 import xpu as kxpu
     from vllm.model_executor.layers.fused_moe import xpu_moe_entry
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation
     from vllm.model_executor.layers.fused_moe.experts import xpu_moe
@@ -161,7 +161,7 @@ def main() -> None:
                 ws = (torch.rand((n, 1), generator=gen) * 0.004 + 0.001).float()
             self.weight_scale = ws
             self.bias = None
-            kern = object.__new__(kxpu.XPUInt8ScaledMMLinearKernel)
+            kern = object.__new__(kxpu.XPUInt8LinearKernel)
             kern.config = SimpleNamespace(
                 is_static_input_scheme=False, input_symmetric=True
             )
@@ -486,7 +486,7 @@ def main() -> None:
             }
     # The merged Triton GEMM against the oneDNN stand-in per gate, 65-256
     # rows, router 512 x 2560 and the 1-column gate: the tier-2 distance.
-    from vllm.model_executor.kernels.linear.scaled_mm.xpu import (
+    from vllm.model_executor.kernels.linear.int8.xpu import (
         _xpu_int8_scaled_mm_func,
     )
 

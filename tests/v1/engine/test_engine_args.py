@@ -14,6 +14,7 @@ from vllm.config import CacheConfig, ModelConfig
 from vllm.config.kv_transfer import KVCacheAccess, KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.engine.arg_utils import EngineArgs
+from vllm.platforms import current_platform
 from vllm.usage.usage_lib import UsageContext
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.utils.hashing import _xxhash
@@ -309,13 +310,8 @@ def test_kv_cache_grow_torch_floor_mib_from_cli():
 
 # Off CUDA and XPU the platform check trips first, before the behavior under test.
 requires_vmm_device = pytest.mark.skipif(
-    not (torch.cuda.is_available() or torch.xpu.is_available()),
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
     reason="requires CUDA or XPU",
-)
-# ROCm refuses single-chunk KV cache access, which POSIX fd importers need.
-requires_cuda_not_rocm = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.version.hip is not None,
-    reason="requires CUDA, not ROCm",
 )
 # ROCm refuses single-chunk KV cache access, which POSIX fd importers need.
 requires_cuda_not_rocm = pytest.mark.skipif(
@@ -489,6 +485,7 @@ def test_extensible_kv_cache_off_with_elastic_ep(monkeypatch, requested):
             _extensible_kv_cache_resolved=False,
             enable_extensible_kv_cache=requested,
             kv_cache_memory_bytes=None,
+            kv_cache_host_pinned=False,
             num_gpu_blocks_override=None,
         ),
         attention_config=SimpleNamespace(hisparse_config=None),
@@ -582,7 +579,6 @@ def test_external_connector_kv_cache_access(connector, access, multi):
 
 
 _NIXL_ACCESS = KVCacheAccess.REGISTERS | KVCacheAccess.EXPORTS_FABRIC
-_LEGACY_IPC = KVCacheAccess.LEGACY_IPC
 
 # vLLM's LMCacheMPConnector imports the optional lmcache package, which is
 # only installed on some platforms (e.g. not on XPU).
@@ -599,7 +595,7 @@ requires_lmcache = pytest.mark.skipif(
         (["OffloadingConnector", "NixlConnector"], _NIXL_ACCESS),
         pytest.param(
             ["NixlConnector", "LMCacheMPConnector"],
-            _NIXL_ACCESS | _LEGACY_IPC,
+            _NIXL_ACCESS | KVCacheAccess.EXPORTS_FD,
             marks=requires_lmcache,
         ),
     ],
@@ -645,7 +641,7 @@ def test_lmcache_mp_connector_without_hook_uses_legacy_ipc(
 
 
 def _nixl_config_for_extensible_kv_cache(
-    monkeypatch, *, platform, requested, imex_channel, transfer=None
+    monkeypatch, *, rocm, requested, imex_channel, transfer=None, xpu=False
 ):
 
     import vllm.platforms
@@ -662,10 +658,10 @@ def _nixl_config_for_extensible_kv_cache(
         # MultiConnector builds each child's KVTransferConfig, whose
         # kv_buffer_device defaults to the platform's device_type.
         SimpleNamespace(
-            device_type="xpu" if platform == "xpu" else "cuda",
-            is_cuda_alike=lambda: platform != "xpu",
-            is_rocm=lambda: platform == "rocm",
-            is_xpu=lambda: platform == "xpu",
+            device_type="xpu" if xpu else "cuda",
+            is_cuda_alike=lambda: not xpu,
+            is_rocm=lambda: rocm,
+            is_xpu=lambda: xpu,
         ),
     )
     monkeypatch.setattr(
@@ -676,6 +672,7 @@ def _nixl_config_for_extensible_kv_cache(
             _extensible_kv_cache_resolved=False,
             enable_extensible_kv_cache=requested,
             kv_cache_memory_bytes=None,
+            kv_cache_host_pinned=False,
             num_gpu_blocks_override=None,
         ),
         attention_config=SimpleNamespace(hisparse_config=None),
@@ -695,7 +692,11 @@ def test_extensible_kv_cache_off_for_registering_connector(
     from vllm.config.vllm import VllmConfig
 
     config = _nixl_config_for_extensible_kv_cache(
-        monkeypatch, platform=platform, requested=requested, imex_channel=True
+        monkeypatch,
+        rocm=platform == "rocm",
+        xpu=platform == "xpu",
+        requested=requested,
+        imex_channel=True,
     )
     unsupported = platform != "cuda"
     if unsupported and requested:
@@ -714,7 +715,7 @@ def test_extensible_kv_cache_on_for_rocm_fd_exporting_connector(monkeypatch, req
 
     config = _nixl_config_for_extensible_kv_cache(
         monkeypatch,
-        platform="rocm",
+        rocm=True,
         requested=requested,
         imex_channel=False,
         transfer=KVTransferConfig(**_EXPORTS_FD_CONNECTOR),
@@ -736,7 +737,7 @@ def test_extensible_kv_cache_with_nixl_needs_an_imex_channel_by_default(
     from vllm.config.vllm import VllmConfig
 
     config = _nixl_config_for_extensible_kv_cache(
-        monkeypatch, platform="cuda", requested=requested, imex_channel=imex_channel
+        monkeypatch, rocm=False, requested=requested, imex_channel=imex_channel
     )
     VllmConfig._resolve_extensible_kv_cache(config)
     assert config.cache_config.enable_extensible_kv_cache is enabled
@@ -747,12 +748,17 @@ def test_extensible_kv_cache_with_nixl_needs_an_imex_channel_by_default(
 @pytest.mark.parametrize("multi", [False, True])
 @pytest.mark.parametrize("requested", [None, True])
 def test_extensible_kv_cache_off_with_lmcache_mp(monkeypatch, multi, requested):
-    """LMCacheMPConnector shares the KV cache through legacy CUDA IPC, which
-    cannot export driver-mapped memory on any platform."""
+    """With `lmcache.mp.use_vmm_api` off, LMCacheMPConnector shares the KV
+    cache through legacy CUDA IPC, which cannot export driver-mapped memory on
+    any platform."""
     import vllm.platforms
     from vllm.config.vllm import VllmConfig
 
-    lmcache = {"kv_connector": "LMCacheMPConnector", "kv_role": "kv_both"}
+    lmcache = {
+        "kv_connector": "LMCacheMPConnector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {"lmcache.mp.use_vmm_api": False},
+    }
     transfer = (
         KVTransferConfig(
             kv_connector="MultiConnector",
@@ -778,6 +784,7 @@ def test_extensible_kv_cache_off_with_lmcache_mp(monkeypatch, multi, requested):
             _extensible_kv_cache_resolved=False,
             enable_extensible_kv_cache=requested,
             kv_cache_memory_bytes=None,
+            kv_cache_host_pinned=False,
             num_gpu_blocks_override=None,
         ),
         attention_config=SimpleNamespace(hisparse_config=None),
@@ -835,7 +842,7 @@ def test_posix_fd_importer_keeps_the_extensible_kv_cache_next_to_nixl(
     )
     config = _nixl_config_for_extensible_kv_cache(
         monkeypatch,
-        platform="cuda",
+        rocm=False,
         requested=None,
         imex_channel=False,
         transfer=transfer,

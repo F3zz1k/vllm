@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
 from collections import defaultdict
-from dataclasses import replace
+from typing import NamedTuple
 
 import torch
 
@@ -20,12 +20,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     get_tail_only_group_ids,
 )
 from vllm.logger import init_logger
-from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
+    KVCacheViews,
     MambaSpec,
-    group_kernel_blocks,
 )
 from vllm.v1.kv_offload.base import (
     CanonicalKVCacheRef,
@@ -36,26 +35,16 @@ from vllm.v1.kv_offload.base import (
     OffloadingSpec,
     OffloadingWorker,
 )
+from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
 
 logger = init_logger(__name__)
 
 
-def b70_mamba_physical_stride() -> bool:
-    """B70_OFFLOAD_MAMBA_PHYSICAL_STRIDE=1 (opt-in, default off; vllm#64140):
-    register non-attention (Mamba) cache views with the allocator's physical
-    block stride. Unset, they use page_size_bytes as on the previous line."""
-    import os
-
-    enabled = os.environ.get(
-        "B70_OFFLOAD_MAMBA_PHYSICAL_STRIDE", "0"
-    ).strip().lower() in ("1", "true", "yes", "on")
-    if enabled:
-        logger.info_once(
-            "B70_OFFLOAD_MAMBA_PHYSICAL_STRIDE=1: Mamba offload views use the "
-            "physical block stride (vllm#64140)"
-        )
-    return enabled
+class _StoreJob(NamedTuple):
+    job_id: int
+    src_spec: GPULoadStoreSpec
+    dst_spec: LoadStoreSpec
 
 
 class OffloadingConnectorWorker:
@@ -87,12 +76,14 @@ class OffloadingConnectorWorker:
         # job_id -> req_id for in-flight loads (None for sync loads).
         self._load_jobs: dict[int, ReqId | None] = {}
         self._failed_recving: set[ReqId] = set()
-        self._unsubmitted_store_jobs: list[
-            tuple[int, GPULoadStoreSpec, LoadStoreSpec]
-        ] = []
+        # Loads rejected at submit time, reported on the next get_finished().
+        self._rejected_loads: set[ReqId] = set()
+        self._unsubmitted_store_jobs: list[_StoreJob] = []
         self._connector_worker_meta = OffloadingWorkerMetadata()
         # Store jobs submitted and not yet reported finished.
         self._inflight_store_jobs: set[int] = set()
+        # The views registered last, which a resize rebuilds the regions from.
+        self._kv_views: KVCacheViews | None = None
         # Under async_init, report readiness once.
         self._report_ready = self.spec.async_init
 
@@ -101,7 +92,8 @@ class OffloadingConnectorWorker:
         self.worker = self.spec.get_worker(kv_caches)
         self.worker.start_deferred_setup()
 
-    def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
+    def register_kv_caches(self, kv_caches: KVCacheViews):
+        self._kv_views = kv_caches
         self._init_worker(self._canonical_kv_caches(kv_caches))
 
     def resize_kv_caches(
@@ -111,170 +103,116 @@ class OffloadingConnectorWorker:
 
         The views keep their storage's base address, so transfers already
         submitted and the pointer arithmetic for block ids stay valid; only
-        the extent of the views the transfers resolve against changes.
+        the extent of the regions the transfers resolve against changes.
 
         Before a shrink the blocks above num_blocks are still mapped and are
         about to go. Stores are deferred to the next step and run on their
         own streams, and nothing makes a store of a block wait for the block
         to be unmapped: the stores not yet submitted are submitted now
-        (against the old views, which still cover their blocks), and every
+        (against the old regions, which still cover their blocks), and every
         store in flight is waited for. Their completion is reported as usual.
         Loads into those blocks cannot be in flight: their requests hold the
         blocks, and the scheduler drained them.
         """
         if num_blocks < self.kv_cache_config.num_blocks and self.worker is not None:
-            self._submit_deferred_stores()
+            deferred, self._unsubmitted_store_jobs = self._unsubmitted_store_jobs, []
+            for job in deferred:
+                self._submit_store(job)
             if self._inflight_store_jobs:
                 self.worker.wait(set(self._inflight_store_jobs))
         self.kv_cache_config = copy.copy(self.kv_cache_config)
         self.kv_cache_config.num_blocks = num_blocks
-        self._kv_caches = self._canonical_kv_caches(kv_caches)
+        if isinstance(kv_caches, KVCacheViews):
+            self._kv_views = kv_caches
+        assert self._kv_views is not None
+        self._kv_caches = self._canonical_kv_caches(self._kv_views)
 
-    def _canonical_kv_caches(
-        self, kv_caches: dict[str, torch.Tensor]
-    ) -> CanonicalKVCaches:
+    def _canonical_kv_caches(self, kv_caches: KVCacheViews) -> CanonicalKVCaches:
         kv_cache_config = self.kv_cache_config
+        memory = kv_caches.memory
+        # Tail-only groups (answer tails, e.g. the QSA ring) follow the
+        # offloading groups in every transfer spec.
         selected_group_ids = get_offloading_group_ids(
             kv_cache_config
         ) + get_tail_only_group_ids(self.vllm_config, kv_cache_config)
-        selected_groups = tuple(
-            kv_cache_config.kv_cache_groups[group_id] for group_id in selected_group_ids
-        )
-        mappings = derive_canonical_mappings(
-            self.vllm_config, kv_cache_config, kv_caches
-        )
-
-        # layer_name -> (num_blocks, page_size_bytes) tensor
-        tensors_per_block: dict[str, tuple[torch.Tensor, ...]] = {}
-        # layer_name -> size of (un-padded) page in bytes
-        unpadded_page_size_bytes: dict[str, int] = {}
-        # layer_name -> size of page in bytes
-        page_size_bytes: dict[str, int] = {}
-        # Canonical rows over a block-outer cache (QSA models) take every layer's
-        # own view, Mamba state views included, at the physical block stride.
+        # Canonical rows over a block-outer cache (QSA models) keep every
+        # layer's own region: see the packed and aliased cases below.
         layout_name = self.vllm_config.cache_config.kv_cache_layout
         block_outer = bool(
             self.spec.config.canonical_layout
             and layout_name
             and KVCacheLayout[layout_name].is_block_outermost
         )
-        for kv_cache_group in selected_groups:
+        mappings = derive_canonical_mappings(
+            self.vllm_config, kv_cache_config, kv_caches
+        )
+
+        # layer_name -> each span of its page, as a (num_blocks, bytes) tensor
+        tensors_per_block: dict[str, tuple[torch.Tensor, ...]] = {}
+        # layer_name -> size of the (un-padded) page in bytes, per span
+        unpadded_page_size_bytes: dict[str, int] = {}
+        for group_id in selected_group_ids:
+            kv_cache_group = kv_cache_config.kv_cache_groups[group_id]
             assert not kv_cache_group.host_resident
-            num_blocks = kv_cache_config.num_blocks
-            per_layer_specs = kv_cache_group.kv_cache_specs
-            for layer_name, layer_kv_cache_spec in per_layer_specs.items():
-                ref = group_kernel_blocks(kv_caches[layer_name], num_blocks)
-                page = layer_kv_cache_spec.page_size_bytes
+            split = kv_caches.kernel_block_sizes[group_id] != kv_cache_group.block_size
+            for layer_name, spec in kv_cache_group.kv_cache_specs.items():
+                if not isinstance(spec, (AttentionSpec, MambaSpec)):
+                    raise NotImplementedError
+                unpadded = spec.unpadded_page_size_bytes
                 # A padded page split into kernel blocks spreads its padding
                 # over them, but offloading copies the payload from page start.
-                if (
-                    isinstance(layer_kv_cache_spec, AttentionSpec)
-                    and page > layer_kv_cache_spec.unpadded_page_size_bytes
-                    and kv_caches[layer_name].shape[0] != num_blocks
-                ):
+                if split and spec.page_size_bytes > unpadded:
                     raise NotImplementedError(
                         "KV offloading does not support padded KV pages split "
                         f"into kernel blocks (layer {layer_name}). Use an "
                         "attention backend that takes the full block size."
                     )
-                elem_size = ref.element_size()
-                byte_offset = ref.storage_offset() * elem_size
-                # Packed layouts interleave layers per block, so a layer's
-                # manager-block stride can exceed its page size.
-                block_stride_bytes = (
-                    ref.stride(0) * elem_size
-                    if isinstance(layer_kv_cache_spec, AttentionSpec)
-                    or b70_mamba_physical_stride()
-                    or block_outer
-                    else page
-                )
-                # LHBNC keeps the head dim outside the block dim, so a block is
-                # contiguous only within a head: register one tensor per head.
-                num_heads = 1
-                head_stride_bytes = 0
-                if block_stride_bytes < page:
-                    num_heads = kv_caches[layer_name].shape[1]
-                    head_stride_bytes = kv_caches[layer_name].stride(1) * elem_size
-                    assert block_stride_bytes * num_heads == page
+                spans = memory.layer_spans[layer_name]
                 tensors_per_block[layer_name] = tuple(
-                    torch.tensor([], dtype=torch.int8, device=ref.device).set_(
-                        ref.untyped_storage(),
-                        byte_offset + head * head_stride_bytes,
-                        (num_blocks, page // num_heads),
-                        (block_stride_bytes, 1),
-                    )
-                    for head in range(num_heads)
+                    memory.span_view(span, kv_cache_config.pool_num_blocks(span.pool))
+                    for span in spans
                 )
-                page_size_bytes[layer_name] = page // num_heads
+                unpadded_page_size_bytes[layer_name] = unpadded // len(spans)
 
-                if isinstance(layer_kv_cache_spec, AttentionSpec):
-                    unpadded_page_size_bytes[layer_name] = (
-                        layer_kv_cache_spec.unpadded_page_size_bytes // num_heads
-                    )
-                elif isinstance(layer_kv_cache_spec, MambaSpec):
-                    unpadded_page_size_bytes[layer_name] = replace(
-                        layer_kv_cache_spec, page_size_padded=None
-                    ).page_size_bytes
-                else:
-                    raise NotImplementedError
-
-        # Packed layouts (e.g. DSv4) interleave all layers within each manager
-        # block: a layer view's block stride exceeds its page size. Offload the
-        # whole packed block as a single transfer region.
-        packed_layer_name = next(
-            (
-                layer_name
-                for layer_name, tensors in tensors_per_block.items()
-                if tensors[0].stride(0) != tensors[0].shape[1]
-            ),
-            None,
-        )
+        # Packed layouts (e.g. DSv4) place several layers' pages in the block
+        # slots of the only segment. Offload the whole slot as one transfer region.
+        pages = {s for n in tensors_per_block for s in memory.layer_spans[n]}
+        segments = memory.segments
         # Canonical rows need each layer's own page and mapping, so a packed
         # (block-outer) cache keeps the per-layer regions built above.
         if (
-            packed_layer_name is not None
-            and kv_cache_config.hisparse_host_num_blocks is None
+            len(segments) == 1
+            and len(pages) > 1
             and not self.spec.config.canonical_layout
         ):
-            (tensor,) = tensors_per_block[packed_layer_name]
-            num_blocks = tensor.shape[0]
-            block_stride = tensor.stride(0)
-            packed_tensor = tensor.as_strided(
-                (num_blocks, block_stride),
-                (block_stride, 1),
-                storage_offset=0,
+            (segment,) = segments
+            stride = segment.block_stride
+            packed = memory.span_view(
+                segment, kv_cache_config.pool_num_blocks(segment.pool)
             )
             return CanonicalKVCaches(
-                [CanonicalKVCacheTensor(packed_tensor, block_stride)],
-                [[CanonicalKVCacheRef(0, block_stride)] for _ in selected_groups],
+                [CanonicalKVCacheTensor(packed, stride)],
+                [[CanonicalKVCacheRef(0, stride)] for _ in selected_group_ids],
             )
 
         block_tensors: list[CanonicalKVCacheTensor] = []
         block_data_refs: dict[str, list[CanonicalKVCacheRef]] = defaultdict(list)
-        # Layers that alias the same bytes (cache groups overlay each other) share
-        # one transfer region: exactly the views with equal address and strides.
-        # Canonical rows over a block-outer cache place each layer by its own
-        # group (overlaid_canonical_offsets), so no layer shares a view there:
+        # Layers that alias the same bytes (cache groups overlay each other) have
+        # equal spans and share one transfer region. Canonical rows over a
+        # block-outer cache place each layer by its own group
+        # (overlaid_canonical_offsets), so no layer shares a region there:
         # which layers happen to share an address depends on the TP size.
         aliased_layers: dict[tuple, list[str]] = defaultdict(list)
-        for layer_name, layer_tensors in tensors_per_block.items():
-            view = layer_tensors[0]
-            key = (view.data_ptr(), view.stride())
+        for layer_name in tensors_per_block:
+            key: tuple = memory.layer_spans[layer_name]
             if block_outer:
                 key += (layer_name,)
             aliased_layers[key].append(layer_name)
 
         for tensor_layer_names in aliased_layers.values():
-            assert len({len(tensors_per_block[n]) for n in tensor_layer_names}) == 1
-
             first_layer_name = tensor_layer_names[0]
             for tensor in tensors_per_block[first_layer_name]:
-                block_tensors.append(
-                    CanonicalKVCacheTensor(
-                        tensor=tensor,
-                        page_size_bytes=page_size_bytes[first_layer_name],
-                    )
-                )
+                block_tensors.append(CanonicalKVCacheTensor(tensor, tensor.shape[1]))
 
                 curr_tensor_idx = len(block_tensors) - 1
                 for layer_name in tensor_layer_names:
@@ -285,12 +223,11 @@ class OffloadingConnectorWorker:
                     )
                     if mapping is None and self.spec.config.canonical_layout:
                         logger.warning(
-                            "Canonical KV offload: layer %s has no mapping (derived: "
-                            "%s, tensors per block: %d, page %d, unpadded %d)",
+                            "Canonical KV offload: layer %s has no mapping "
+                            "(derived: %s, spans: %d, unpadded page %d)",
                             layer_name,
                             layer_name in mappings,
                             len(tensors_per_block[first_layer_name]),
-                            page_size_bytes[layer_name],
                             unpadded_page_size_bytes[layer_name],
                         )
                     assert (
@@ -307,9 +244,9 @@ class OffloadingConnectorWorker:
                     )
 
         group_data_refs: list[list[CanonicalKVCacheRef]] = []
-        for kv_cache_group in selected_groups:
+        for group_id in selected_group_ids:
             group_refs: list[CanonicalKVCacheRef] = []
-            for layer_name in kv_cache_group.layer_names:
+            for layer_name in kv_cache_config.kv_cache_groups[group_id].layer_names:
                 group_refs += block_data_refs[layer_name]
             group_data_refs.append(group_refs)
 
@@ -320,42 +257,59 @@ class OffloadingConnectorWorker:
 
     def handle_preemptions(self, kv_connector_metadata: OffloadingConnectorMetadata):
         assert self.worker is not None
+        jobs_to_flush = kv_connector_metadata.jobs_to_flush or set()
 
-        # Pop jobs_to_flush from store_jobs into _unsubmitted_store_jobs
-        # so the existing submission loop below submits them before wait().
-        if kv_connector_metadata.jobs_to_flush:
-            for job_id in kv_connector_metadata.jobs_to_flush:
-                entry = kv_connector_metadata.store_jobs.pop(job_id, None)
-                if entry is not None:
-                    if not self._is_store_writer:
-                        self._connector_worker_meta.mark_completed(job_id)
-                        continue
-                    assert isinstance(entry.src_spec, GPULoadStoreSpec)
-                    self._unsubmitted_store_jobs.append(
-                        (job_id, entry.src_spec, entry.dst_spec)
-                    )
+        # Pop the flushed jobs out of store_jobs: their copies come first, and
+        # prepare_store_kv must not defer them to a later step.
+        flushed: list[_StoreJob] = []
+        for job_id in jobs_to_flush:
+            entry = kv_connector_metadata.store_jobs.pop(job_id, None)
+            if entry is None:
+                continue
+            if not self._is_store_writer:
+                self._connector_worker_meta.mark_completed(job_id)
+                continue
+            assert isinstance(entry.src_spec, GPULoadStoreSpec)
+            flushed.append(_StoreJob(job_id, entry.src_spec, entry.dst_spec))
 
-        # Submit deferred stores from previous step (and jobs_to_flush above).
-        self._submit_deferred_stores()
+        deferred, self._unsubmitted_store_jobs = self._unsubmitted_store_jobs, []
+        if jobs_to_flush:
+            flushed_deferred: list[_StoreJob] = []
+            unflushed_deferred: list[_StoreJob] = []
+            for job in deferred:
+                if job.job_id in jobs_to_flush:
+                    flushed_deferred.append(job)
+                else:
+                    unflushed_deferred.append(job)
 
-        if kv_connector_metadata.jobs_to_flush:
-            self.worker.wait(kv_connector_metadata.jobs_to_flush)
+            # Submit the flush copies before the unflushed ones, so they do not
+            # queue behind transfers that may overlap this step's forward.
+            for job in flushed + flushed_deferred:
+                self._submit_store(job)
+            # This step's forward waits for the copies on the device, so the
+            # host does not sleep here.
+            self.worker.make_compute_wait(jobs_to_flush)
+            for job in unflushed_deferred:
+                self._submit_store(job)
+        else:
+            for job in deferred:
+                self._submit_store(job)
 
-    def _submit_deferred_stores(self) -> None:
+    def _submit_store(self, job: _StoreJob) -> None:
         assert self.worker is not None
-        for job_id, src_spec, dst_spec in self._unsubmitted_store_jobs:
-            assert isinstance(src_spec, GPULoadStoreSpec)
-            device_ptrs = resolve_device_pointers(src_spec, self._kv_caches)
-            success = self.worker.submit_store(job_id, device_ptrs, dst_spec)
-            assert success
-            self._inflight_store_jobs.add(job_id)
-        self._unsubmitted_store_jobs.clear()
+        device_ptrs = resolve_device_pointers(job.src_spec, self._kv_caches)
+        if self.worker.submit_store(job.job_id, device_ptrs, job.dst_spec):
+            self._inflight_store_jobs.add(job.job_id)
+        else:
+            self._connector_worker_meta.mark_completed(job.job_id, success=False)
 
     def start_kv_transfers(self, metadata: OffloadingConnectorMetadata):
         assert self.worker is not None
         if not metadata.offloading_enabled:
             assert not metadata.store_jobs and not metadata.load_jobs
-        self._submit_deferred_stores()
+        for job in self._unsubmitted_store_jobs:
+            self._submit_store(job)
+        self._unsubmitted_store_jobs.clear()
 
         sync_job_ids: set[int] = set()
         for job_id, entry in metadata.load_jobs.items():
@@ -371,7 +325,16 @@ class OffloadingConnectorWorker:
             else:
                 self._load_jobs[job_id] = entry.req_id
                 success = self.worker.submit_load(job_id, entry.src_spec, device_ptrs)
-            assert success
+            if success:
+                continue
+            self._load_jobs.pop(job_id, None)
+            self._connector_worker_meta.mark_completed(job_id, success=False)
+            if entry.sync:
+                # Its request runs this step on unloaded KV; fail loudly.
+                raise RuntimeError(f"KV offload sync load job {job_id} failed")
+            assert entry.req_id is not None
+            self._failed_recving.add(entry.req_id)
+            self._rejected_loads.add(entry.req_id)
         if sync_job_ids:
             self.worker.wait(sync_job_ids)
 
@@ -386,7 +349,7 @@ class OffloadingConnectorWorker:
             # to token sampling, thereby avoiding delays to token generation.
             assert isinstance(entry.src_spec, GPULoadStoreSpec)
             self._unsubmitted_store_jobs.append(
-                (job_id, entry.src_spec, entry.dst_spec)
+                _StoreJob(job_id, entry.src_spec, entry.dst_spec)
             )
 
     def get_finished(self, finished_req_ids: set[str]) -> tuple[set[str], set[str]]:
@@ -400,13 +363,19 @@ class OffloadingConnectorWorker:
 
         """
         assert self.worker is not None
-        finished_recving: set[str] = set()
+        finished_recving: set[str] = set(self._rejected_loads)
+        self._rejected_loads.clear()
         for transfer_result in self.worker.get_finished():
             job_id = transfer_result.job_id
             is_load = job_id in self._load_jobs
             self._inflight_store_jobs.discard(job_id)
+            if transfer_result.fatal and is_load:
+                # The copy may still write the load's destination blocks.
+                raise RuntimeError(f"KV offload load job {job_id} failed fatally")
             if not transfer_result.success:
-                self._connector_worker_meta.mark_completed(job_id, success=False)
+                self._connector_worker_meta.mark_completed(
+                    job_id, success=False, fatal=transfer_result.fatal
+                )
                 req_id = self._load_jobs.pop(job_id, None)
                 if is_load and req_id is None:
                     # Its request already ran this step on the unloaded KV,

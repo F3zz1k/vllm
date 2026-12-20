@@ -20,7 +20,7 @@ succeeds when the server again serves the arena the workers mapped.
 """
 
 import time
-from collections.abc import Callable, Collection, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from typing import Any
 
 from typing_extensions import override
@@ -41,6 +41,8 @@ from vllm.v1.kv_offload.base import (
     ReqContext,
     RequestOffloadingContext,
     ScheduleEndContext,
+    StepEndContext,
+    StepResult,
     StoreTrigger,
 )
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec, CPUOffloadingMetrics
@@ -163,7 +165,9 @@ class SharedPoolOffloadingManager(OffloadingManager):
         return RequestOffloadingContext(policy=OffloadPolicy.REQUEST_LEVEL)
 
     @override
-    def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
+    def lookup(
+        self, key: OffloadKey, req_context: ReqContext, *, record_sync: bool = True
+    ) -> LookupResult:
         try:
             (result,) = self._call_soft(P.OP_LOOKUP, [bytes(key)])  # type: ignore[misc]
         except ConnectionError:
@@ -193,6 +197,19 @@ class SharedPoolOffloadingManager(OffloadingManager):
         return [_LOOKUP_RESULTS[r] for r in results]  # type: ignore[union-attr]
 
     @override
+    def commit_hits(
+        self, keys: Collection[OffloadKey], req_context: ReqContext
+    ) -> Mapping[OffloadKey, CacheHitSource] | None:
+        """All or nothing over one batched lookup: a present key is
+        committable (pending ones too), and the server holds a HIT until the
+        end of this step, which covers the prepare_load that follows."""
+        if not keys:
+            return None
+        keys = list(keys)
+        if LookupResult.MISS in self.lookup_batch(keys, req_context):
+            return None
+        return dict.fromkeys(keys, CacheHitSource.HOST)
+
     def get_load_source(
         self, key: OffloadKey, req_context: ReqContext
     ) -> CacheHitSource:
@@ -215,7 +232,6 @@ class SharedPoolOffloadingManager(OffloadingManager):
         except ConnectionError:
             pass
 
-    @override
     def complete_load(
         self, keys: Collection[OffloadKey], req_context: ReqContext
     ) -> None:
@@ -231,6 +247,7 @@ class SharedPoolOffloadingManager(OffloadingManager):
         req_context: ReqContext,
         *,
         trigger: StoreTrigger = StoreTrigger.ON_COMPUTE,
+        drain: bool = False,
     ) -> PrepareStoreOutput | None:
         """A compute-time store, in the run of the request that makes it (a
         hand-off is stored the same way: the server orders runs, not
@@ -298,7 +315,6 @@ class SharedPoolOffloadingManager(OffloadingManager):
         except ConnectionError:
             pass
 
-    @override
     def complete_store(
         self,
         keys: Collection[OffloadKey],
@@ -322,9 +338,26 @@ class SharedPoolOffloadingManager(OffloadingManager):
         return None
 
     @override
-    def on_schedule_end(self, context: ScheduleEndContext) -> None:
+    def on_schedule_end(self, context: ScheduleEndContext) -> bool:
         self._end_session()
         self._maybe_reconnect()
+        return False
+
+    @override
+    def on_step_end(self, context: StepEndContext) -> StepResult:
+        for transfer in context.transfers:
+            if transfer.trigger is None:
+                self.complete_load(transfer.keys, transfer.req_context)
+            else:
+                # A fatal store may still write its rows: drop them like a
+                # failed one (the server never publishes them).
+                self.complete_store(
+                    transfer.keys,
+                    transfer.req_context,
+                    trigger=transfer.trigger,
+                    success=transfer.success and not transfer.fatal,
+                )
+        return StepResult(events=list(self.take_events()), stats=self.get_stats())
 
     @override
     def reset_cache(self) -> None:
@@ -337,7 +370,6 @@ class SharedPoolOffloadingManager(OffloadingManager):
         except ConnectionError:
             pass
 
-    @override
     def take_events(self) -> Iterable[OffloadingEvent]:
         if self.events is not None:
             yield from self.events
@@ -389,7 +421,6 @@ class SharedPoolOffloadingManager(OffloadingManager):
         except (KeyError, TypeError, ValueError):
             return None
 
-    @override
     def get_stats(self) -> OffloadingConnectorStats | None:
         stats = OffloadingConnectorStats()
         for size in self._allocation_sizes:

@@ -181,15 +181,19 @@ def lookup_results(
     keys: Iterable[OffloadKey],
     req_context: ReqContext,
     stop_at_miss: bool,
+    lookup: Callable[[OffloadKey], LookupResult] | None = None,
 ) -> Iterator[tuple[OffloadKey, LookupResult]]:
     """Pair each key with its lookup result. A manager that answers many keys
     in one call (`lookup_batch`, e.g. the shared pool) gets one call per scan
     instead of one per key; with `stop_at_miss` it may stop after the first
-    MISS, as a prefix scan would."""
+    MISS, as a prefix scan would. Other managers are asked key by key, through
+    `lookup` when given (the scheduler's metric-aware lookup)."""
     lookup_batch = getattr(manager, "lookup_batch", None)
     if lookup_batch is None:
         for key in keys:
-            yield key, manager.lookup(key, req_context)
+            yield key, (
+                lookup(key) if lookup is not None else manager.lookup(key, req_context)
+            )
         return
     keys = list(keys)
     yield from zip(keys, lookup_batch(keys, req_context, stop_at_miss))
@@ -243,18 +247,20 @@ class _StateNotingSink:
         self._band = band
 
     def prepare_store(
-        self, keys: Collection[OffloadKey], req_context: ReqContext
+        self,
+        keys: Collection[OffloadKey],
+        req_context: ReqContext,
+        *,
+        drain: bool = False,
     ) -> PrepareStoreOutput | None:
-        out = self._sink.prepare_store(keys, req_context)
+        out = self._sink.prepare_store(keys, req_context, drain=drain)
         if out is not None and WRITE_BACK:
             self._band._note_states(keys)
         return out
 
-    def record_allocation_failure(self) -> None:
-        self._sink.record_allocation_failure()
-
-    def add_job(self, *args, **kwargs) -> None:
-        self._sink.add_job(*args, **kwargs)
+    def __getattr__(self, name: str) -> Any:
+        # The rest of the StoreJobSink protocol is the wrapped sink's.
+        return getattr(self._sink, name)
 
 
 class WriteBackBand:
@@ -477,9 +483,12 @@ class WriteBackBand:
         req_status: RequestOffloadState,
         complete_hit: int | None,
         max_num_new_tokens: int | None,
+        readable_keys: set[OffloadKey],
     ) -> tuple[int | None, bool]:
         """_lookup: (tokens an answer tail lets the request load, or None;
-        whether to defer the lookup for a tail still being written)."""
+        whether to defer the lookup for a tail still being written). The
+        keys of a granted tail join `readable_keys`, the set the load commit
+        checks (the lookup probe's)."""
         req_status.tail_key = None
         if (
             complete_hit is None
@@ -487,7 +496,9 @@ class WriteBackBand:
             or not req_status.req.tail_candidates
         ):
             return None, False
-        return self._lookup_answer_tail(req_status, complete_hit, max_num_new_tokens)
+        return self._lookup_answer_tail(
+            req_status, complete_hit, max_num_new_tokens, readable_keys
+        )
 
     def _load_tail_only_groups(
         self: "OffloadingConnectorScheduler",
@@ -513,7 +524,7 @@ class WriteBackBand:
             dst_block_ids.append(ring[0].block_id)
             group_sizes.append(1)
             block_indices.append(0)
-            self._current_batch_allocated_block_ids.add(ring[0].block_id)
+            self._current_batch_write_candidate_block_ids.add(ring[0].block_id)
 
     def _build_boundary_attention_jobs(
         self: "OffloadingConnectorScheduler",
@@ -578,7 +589,7 @@ class WriteBackBand:
                 if not members:
                     continue
                 store_output = sink.prepare_store(
-                    [m[4] for m in members], req_status.req_context
+                    [m[4] for m in members], req_status.make_req_context()
                 )
                 if store_output is None:
                     self._wb_counts["boundary_set_refused"] += 1
@@ -711,7 +722,7 @@ class WriteBackBand:
             return
         merge_tag = getattr(self.manager, "merge_tag", None)
         if merge_tag is not None:
-            merge_tag(req_status.req_context, tag)
+            merge_tag(req_status.make_req_context(), tag)
         if not WRITE_BACK:
             return
         extras: set = set()
@@ -1540,6 +1551,7 @@ class WriteBackBand:
         req_status: RequestOffloadState,
         complete_hit: int,
         max_num_new_tokens: int | None,
+        readable_keys: set[OffloadKey],
     ) -> tuple[int | None, bool]:
         """Tokens a stored answer tail lets this request load, deepest first
         among the tails the core named, all of its rows or none; and whether
@@ -1565,7 +1577,7 @@ class WriteBackBand:
         probes = lookup_results(
             self.manager,
             [make_offload_key(h, first_group) for _, h in cands],
-            req_status.req_context,
+            req_status.make_req_context(),
             False,
         )
         by_group = [gs.offload_keys for gs in req_status.group_states]
@@ -1580,7 +1592,7 @@ class WriteBackBand:
             results = [
                 r
                 for _, r in lookup_results(
-                    self.manager, keys, req_status.req_context, True
+                    self.manager, keys, req_status.make_req_context(), True
                 )
             ]
             if len(results) < len(keys) or LookupResult.MISS in results:
@@ -1594,6 +1606,7 @@ class WriteBackBand:
                 continue
             req_status.partial_tail_boundary = resume
             req_status.tail_key = tail_hash
+            readable_keys.update(keys)
             return resume - local, False
         return None, False
 
@@ -1624,7 +1637,7 @@ class WriteBackBand:
         if req_status.tail_key is None:
             return req_status.register_boundary_key(group_idx, boundary)
         key = make_offload_key(req_status.tail_key, group_idx)
-        req_status.req_context.set_offload_key_position(key, boundary)
+        req_status.key_index.positions[key] = boundary
         return key
 
     def request_flush_on_stop(self) -> None:

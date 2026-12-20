@@ -15,6 +15,9 @@ from contextlib import suppress
 from functools import cache
 from typing import TYPE_CHECKING, Any
 
+if TYPE_CHECKING:
+    import torch
+
 from vllm.logger import init_logger
 
 if TYPE_CHECKING:
@@ -526,7 +529,8 @@ class XpuVmmDriver(VmmDriver):
 
     def __init__(self) -> None:
         import torch
-        import vllm_xpu_kernels._xpu_C  # noqa: F401
+        import vllm_xpu_kernels._C  # noqa
+        import vllm_xpu_kernels._xpu_C  # noqa
 
         self._ops = torch.ops._xpu_C
         if not hasattr(self._ops, "vmm_reserve"):
@@ -545,9 +549,7 @@ class XpuVmmDriver(VmmDriver):
 
     def granularity(self, device_index: int, export_handle_types: int = 0) -> int:
         if export_handle_types:
-            raise RuntimeError(
-                "XPU VMM allocations cannot be exported to another process."
-            )
+            raise RuntimeError("XPU VMM does not support exportable handle types.")
         return self._ops.vmm_granularity(device_index)
 
     def reserve(self, size: int) -> int:
@@ -558,11 +560,7 @@ class XpuVmmDriver(VmmDriver):
 
     def create(self, size: int, device_index: int, export_handle_types: int = 0) -> int:
         if export_handle_types:
-            # The kernels' ops have no exportable allocation; the config
-            # keeps connectors that need one off XPU's extensible cache.
-            raise RuntimeError(
-                "XPU VMM allocations cannot be exported to another process."
-            )
+            raise RuntimeError("XPU VMM does not support exportable handle types.")
         return self._ops.vmm_create(size, device_index)
 
     def map(self, ptr: int, size: int, handle: int) -> None:
@@ -578,8 +576,9 @@ class XpuVmmDriver(VmmDriver):
         self._ops.vmm_release(handle)
 
     def uint8_tensor(self, ptr: int, num_bytes: int, device_index: int) -> torch.Tensor:
-        # DLPack cannot be used: torch infers a kDLOneAPI tensor's device from
-        # its pointer, which fails for addresses outside a USM allocation.
+        # DLPack cannot be used on XPU: for XPU tensors (DLPack device
+        # type kDLOneAPI), torch.from_dlpack infers the device by querying SYCL
+        # USM pointer metadata, which rejects VMM virtual addresses.
         return self._ops.vmm_tensor_from_ptr(ptr, num_bytes, device_index)
 
 

@@ -67,12 +67,12 @@ logger = init_logger(__name__)
 def int8_kernel(layer: torch.nn.Module | None):
     """The INT8 W8A8 kernel of ``layer`` when its activations are dynamic,
     symmetric, per token (the ones ``entry_rows`` serves), else None."""
-    from vllm.model_executor.kernels.linear.scaled_mm.triton import (
-        TritonInt8ScaledMMLinearKernel,
+    from vllm.model_executor.kernels.linear.int8.triton import (
+        TritonInt8LinearKernel,
     )
 
     kernel = getattr(getattr(layer, "scheme", None), "kernel", None)
-    if not isinstance(kernel, TritonInt8ScaledMMLinearKernel):
+    if not isinstance(kernel, TritonInt8LinearKernel):
         return None
     c = kernel.config
     if c.is_static_input_scheme or not c.input_symmetric:
@@ -379,9 +379,9 @@ def resolve(runner, force_platform: bool = False) -> EntryPlan | None:
         ):
             why.append("merged gates: a gate has a bias")
         else:
-            from vllm.model_executor.kernels.linear.scaled_mm.xpu import (
+            from vllm.model_executor.kernels.linear.int8.xpu import (
                 XPU_INT8_ONEDNN_MIN_ROWS,
-                XPUInt8ScaledMMLinearKernel,
+                XPUInt8LinearKernel,
             )
             from vllm.model_executor.utils import refill_derived
 
@@ -394,8 +394,8 @@ def resolve(runner, force_platform: bool = False) -> EntryPlan | None:
                 refill_derived(runner, "_xpu_gates_s", torch.cat([sr, sg], 0))
                 runner._xpu_gates_n1 = wr.shape[0]
                 plan.gates = (gate, expert_gate)
-                if isinstance(kr, XPUInt8ScaledMMLinearKernel) or isinstance(
-                    kg, XPUInt8ScaledMMLinearKernel
+                if isinstance(kr, XPUInt8LinearKernel) or isinstance(
+                    kg, XPUInt8LinearKernel
                 ):
                     if want_gates == 2:
                         # Tier 2 above the split: the merged Triton GEMM

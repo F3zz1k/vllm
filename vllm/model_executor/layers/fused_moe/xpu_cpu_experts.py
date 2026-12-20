@@ -168,15 +168,15 @@ def _op_run(*args: Any) -> None:
 # helper), and one batched copy call over (source, destination, bytes)
 # triples on the current stream, reading registered sources in stream order.
 def _host_register(ptr: int, num_bytes: int) -> bool:
-    from vllm.v1.kv_offload.cpu.host_register import host_register
+    from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
 
-    return host_register(ptr, num_bytes)
+    return get_device_runtime().register_host(ptr, num_bytes)
 
 
 def _host_unregister(ptr: int) -> None:
-    from vllm.v1.kv_offload.cpu.host_register import host_unregister
+    from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
 
-    host_unregister(ptr)
+    get_device_runtime().unregister_host(ptr)
 
 
 def _dma_batch(src: torch.Tensor, dst: torch.Tensor, sizes: torch.Tensor) -> None:
