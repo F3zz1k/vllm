@@ -966,8 +966,16 @@ class WriteBackBand:
             # restore at the full-attention depth reads only the window ending
             # there. Earlier window chunks leave the GPU unstored, so listing
             # them would break the run at its root.
-            depth = len(by_group[ref]) * configs[ref].tokens_per_chunk
-            return self._chain_at_depth(by_group, depth) if depth else []
+            # The deepest depth whose window ``have`` reports present: the last
+            # chunk may never be cached (a turn ending on a chunk boundary).
+            ref_tpc = configs[ref].tokens_per_chunk
+            for i in range(len(by_group[ref]) - 1, -1, -1):
+                depth = (i + 1) * ref_tpc
+                if have is None or all(
+                    have(k) for k in self._point_keys(by_group, depth)
+                ):
+                    return self._chain_at_depth(by_group, depth)
+            return []
         if ref is None or not by_group[ref]:
             return []
         ref_tpc = configs[ref].tokens_per_chunk
