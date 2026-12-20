@@ -939,3 +939,31 @@ def test_a_pinned_alias_block_without_its_own_hash_is_released(band, monkeypatch
     assert alias.block_hash is None and alias.ref_cnt == 1
     scheduler._unpin(key)
     assert alias.ref_cnt == 0 and not scheduler._wb_pinned
+
+
+def test_restore_chain_without_state_keeps_only_the_sliding_window():
+    """SWA + full attention, no recurrent state (Glimmer): the chain holds the
+    full-attention prefix and only the window ending at its depth. Window
+    chunks below that leave the GPU unstored; listing them broke every run."""
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+
+    tpc = 4
+    full = SimpleNamespace(group_idx=0, tokens_per_chunk=tpc, manager_cls=FullAttentionManager,
+                           sliding_window_size_in_chunks=None)
+    swa = SimpleNamespace(group_idx=1, tokens_per_chunk=tpc, manager_cls=FullAttentionManager,
+                          sliding_window_size_in_chunks=2,
+                          load_window_size_in_chunks=lambda num_tokens: 2)
+    fake = SimpleNamespace(config=SimpleNamespace(kv_group_configs=[full, swa]),
+                           _state_group_ids=frozenset(), _chain_ref_group=0)
+    fake._chain_at_depth = lambda by_group, depth: sched_mod.WriteBackBand._chain_at_depth(
+        fake, by_group, depth)
+    by_group = [[_hkey(i, g) for i in range(6)] for g in (0, 1)]
+    chain = sched_mod.WriteBackBand._restore_chain(fake, by_group)
+    assert chain[:4] == by_group[0][:4]
+    assert set(chain) == set(by_group[0]) | {by_group[1][4], by_group[1][5]}
+    # A limit moves the window down with the depth.
+    shallow = sched_mod.WriteBackBand._restore_chain(fake, by_group, limit=3 * tpc - 1)
+    assert set(shallow) == set(by_group[0][:3]) | {by_group[1][1], by_group[1][2]}
+    # Without a sliding-window group every key is read, as before.
+    fake.config.kv_group_configs = [full, SimpleNamespace(**{**vars(full), "group_idx": 1})]
+    assert set(sched_mod.WriteBackBand._restore_chain(fake, by_group)) == set(by_group[0] + by_group[1])
