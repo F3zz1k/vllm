@@ -38,7 +38,9 @@ def flush(band, monkeypatch):  # noqa: F811
 
     scheduler.manager.prepare_store_run = MagicMock(side_effect=prepare_store_run)
     scheduler.manager.pool_flush_rows = MagicMock(return_value=None)
-    scheduler.manager.has_pending_work = MagicMock(return_value=False)
+    # The manager reports nothing pending (StepResult / on_schedule_end).
+    scheduler.manager.on_schedule_end = MagicMock(return_value=False)
+    scheduler._manager_results.pending = False
     scheduler._has_state_groups = True  # runs only, as on the hybrid models
     old = _register_run(scheduler, blocks, (1,))  # block 2
     new = _register_run(scheduler, blocks, (2, 5))  # blocks 3, 6 (newest)

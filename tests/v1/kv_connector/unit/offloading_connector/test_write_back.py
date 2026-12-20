@@ -97,6 +97,9 @@ def band(monkeypatch):
     blocks[4].set_block_hash(make_block_hash_with_group_id(BlockHash(b"p5"), group), chunk + 1)
     pool = FakeGPUPool(blocks)
     scheduler.bind_gpu_block_pool(pool)
+    # A cache reset reads running requests' sliding-window block ids from the
+    # core scheduler; these tests hold no blocks there.
+    scheduler.bind_core_block_ids(lambda req_id: tuple([] for _ in range(64)))
     # Band mechanics on lone blocks; the state-class rule has its own test.
     scheduler._has_state_groups = False
     scheduler.manager.pool_free_fraction = MagicMock(return_value=0.0)
@@ -266,9 +269,12 @@ def test_a_block_of_no_known_run_is_a_run_of_its_own(band):
 
 
 def _finished(scheduler, keys_by_group):
+    ctx = ReqContext(req_id="req")
     return SimpleNamespace(
         group_states=[SimpleNamespace(offload_keys=k) for k in keys_by_group],
-        req_context=ReqContext(req_id="req"),
+        req_context=ctx,
+        make_req_context=lambda *_args, **_kw: ctx,
+        req=SimpleNamespace(answer_tail=None),
     )
 
 
@@ -401,7 +407,8 @@ def test_reset_cache_merges_a_finished_unsignalled_request(band):
         idx for idx, cfg in enumerate(scheduler.config.kv_group_configs)
         if not issubclass(cfg.manager_cls, MambaManager)
     )
-    status.group_states[attn_idx].offload_keys.append(OffloadKey(b"tip"))
+    group_state = status.group_states[attn_idx]
+    group_state.offload_keys = [*group_state.offload_keys, OffloadKey(b"tip")]
     scheduler.manager.merge_tag = MagicMock()
     scheduler.reset_cache()
     (ctx, tag), _ = scheduler.manager.merge_tag.call_args
