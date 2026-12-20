@@ -404,7 +404,7 @@ class InputProcessor:
         """B70-CJK: resolve the per-request Han-mask flag once, at admission.
         Chat requests arrive resolved (system/user turns only); everything else
         is decided here from the prompt tokens."""
-        from vllm.v1.sample import b70_cjk
+        from vllm.v1.worker.gpu.sample import b70_cjk
 
         if not b70_cjk.enabled():
             return

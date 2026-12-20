@@ -91,7 +91,7 @@ def _api_servers(app_state: Any) -> int:
 
 
 def state(app_state: Any) -> dict[str, Any]:
-    from vllm.v1.sample import b70_cjk
+    from vllm.v1.worker.gpu.sample import b70_cjk
 
     servings = _servings(app_state)
     base = _base(app_state)
@@ -114,7 +114,7 @@ def state(app_state: Any) -> dict[str, Any]:
 
 def check(app_state: Any, args: dict[str, Any]) -> None:
     """Raise DefaultsRefused (nothing changed) when `args` cannot apply."""
-    from vllm.v1.sample import b70_cjk
+    from vllm.v1.worker.gpu.sample import b70_cjk
 
     if not args:
         raise DefaultsRefused("name at least one default to change")
@@ -154,7 +154,7 @@ def check(app_state: Any, args: dict[str, Any]) -> None:
 
 def apply(app_state: Any, args: dict[str, Any]) -> dict[str, Any]:
     """Check, then change every handler's defaults; {key: [old, new]}."""
-    from vllm.v1.sample import b70_cjk
+    from vllm.v1.worker.gpu.sample import b70_cjk
 
     check(app_state, args)
     base = _base(app_state)

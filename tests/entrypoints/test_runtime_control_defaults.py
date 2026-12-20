@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.entrypoints.serve.dev.control import api_router
-from vllm.v1.sample import b70_cjk
+from vllm.v1.worker.gpu.sample import b70_cjk
 
 from .test_runtime_control_endpoint import FakeEngineClient
 

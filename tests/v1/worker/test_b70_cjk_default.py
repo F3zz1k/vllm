@@ -8,7 +8,7 @@ import json
 
 import pytest
 
-from vllm.v1.sample import b70_cjk
+from vllm.v1.worker.gpu.sample import b70_cjk
 
 HAN_TURN = "Добре, напомни ми: 服务/于 беше в отговор 1"
 USER_BG = [{"role": "user", "content": "Здравей"}]

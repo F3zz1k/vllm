@@ -30,7 +30,7 @@ import pytest  # noqa: E402
 import torch  # noqa: E402
 
 from vllm.triton_utils import tl, tldevice  # noqa: E402
-from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch  # noqa: E402
+from vllm.v1.worker.gpu.sample.topk_topp_sampler import apply_top_k_top_p_pytorch  # noqa: E402
 from vllm.v1.worker.gpu.sample import topk_first_sampler as sm  # noqa: E402
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (  # noqa: E402
     rejection_sample,

@@ -8,7 +8,7 @@ import json
 
 import pytest
 
-from vllm.v1.sample import b70_cjk
+from vllm.v1.worker.gpu.sample import b70_cjk
 
 OC = b70_cjk.OPENCLAW_MARKER
 HERMES_NOTE = (

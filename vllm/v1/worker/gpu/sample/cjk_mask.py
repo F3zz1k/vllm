@@ -22,7 +22,7 @@ import torch
 
 from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
-from vllm.v1.sample import b70_cjk
+from vllm.v1.worker.gpu.sample import b70_cjk
 from vllm.v1.worker.gpu.buffer_utils import UvaBackedTensor
 
 if TYPE_CHECKING:

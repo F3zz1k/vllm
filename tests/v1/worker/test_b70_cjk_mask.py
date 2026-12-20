@@ -26,7 +26,7 @@ from vllm.triton_utils import tl, tldevice  # noqa: E402
 
 tldevice.log1p = lambda x: tl.log(1.0 + x)
 
-from vllm.v1.sample import b70_cjk  # noqa: E402
+from vllm.v1.worker.gpu.sample import b70_cjk  # noqa: E402
 from vllm.v1.worker.gpu.sample import cjk_mask as cm  # noqa: E402
 
 TOK = os.environ.get("B70_CJK_TOKENIZER")
@@ -345,7 +345,7 @@ def test_apply_skips_unflagged_batch_and_strided(state):
 
 def test_rejection_never_emits_masked():
     verifier = "stock"
-    from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
+    from vllm.v1.worker.gpu.sample.topk_topp_sampler import apply_top_k_top_p_pytorch
     from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import rejection_sample
 
     class _T:
