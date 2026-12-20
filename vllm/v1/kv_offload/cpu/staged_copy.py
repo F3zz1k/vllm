@@ -638,6 +638,10 @@ def staged_handler_factory(
 
     def make(lane: str, **kwargs: Any) -> StagedOffloadingHandler | None:
         if not isinstance(kwargs["engine"], ThreadedCopyEngine):
+            logger.warning_once(
+                "Staged KV offload copies need the copy thread "
+                "(VLLM_KV_OFFLOAD_COPY_THREAD=1); copying unstaged instead."
+            )
             return None
         return StagedOffloadingHandler(
             **kwargs,
