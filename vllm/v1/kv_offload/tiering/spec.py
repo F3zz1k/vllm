@@ -656,6 +656,8 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             num_cpu_chunks=self.num_chunks,
             mmap_region=worker_mmap,
             canonical_layout=self.config.canonical_layout,
+            # Rows are sized overlaid (CPUOffloadingSpec); lay them out so too.
+            canonical_row_bytes_per_block=self.config.canonical_kv_bytes_per_block,
             defer_host_setup=self.async_init,
             prefault_shard=prefault_shard,
             pin_pace=self.async_init_pin_pace,

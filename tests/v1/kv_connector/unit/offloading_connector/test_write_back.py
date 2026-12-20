@@ -964,6 +964,8 @@ def test_restore_chain_without_state_keeps_only_the_sliding_window():
                            _state_group_ids=frozenset(), _chain_ref_group=0)
     fake._chain_at_depth = lambda by_group, depth: sched_mod.WriteBackBand._chain_at_depth(
         fake, by_group, depth)
+    fake._point_keys = lambda by_group, boundary: sched_mod.WriteBackBand._point_keys(
+        fake, by_group, boundary)
     by_group = [[_hkey(i, g) for i in range(6)] for g in (0, 1)]
     chain = sched_mod.WriteBackBand._restore_chain(fake, by_group)
     assert chain[:4] == by_group[0][:4]
@@ -971,6 +973,12 @@ def test_restore_chain_without_state_keeps_only_the_sliding_window():
     # A limit moves the window down with the depth.
     shallow = sched_mod.WriteBackBand._restore_chain(fake, by_group, limit=3 * tpc - 1)
     assert set(shallow) == set(by_group[0][:3]) | {by_group[1][1], by_group[1][2]}
+    # The last window chunk was never cached: the chain ends one chunk earlier,
+    # at the deepest depth whose whole window is present.
+    missing = by_group[1][5]
+    walked = sched_mod.WriteBackBand._restore_chain(fake, by_group, have=lambda k: k != missing)
+    assert set(walked) == set(by_group[0][:5]) | {by_group[1][3], by_group[1][4]}
+    assert sched_mod.WriteBackBand._restore_chain(fake, by_group, have=lambda k: False) == []
     # Without a sliding-window group every key is read, as before.
     fake.config.kv_group_configs = [full, SimpleNamespace(**{**vars(full), "group_idx": 1})]
     assert set(sched_mod.WriteBackBand._restore_chain(fake, by_group)) == set(by_group[0] + by_group[1])
