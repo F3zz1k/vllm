@@ -749,13 +749,22 @@ class OffloadingConnectorScheduler(WriteBackBand, OffloadingParent):
                             readable_tokens = min(previous, readable_tokens)
                         probe.readable_full_attention_boundary = readable_tokens
                 else:
-                    required_window = sliding_window_size_in_chunks
                     candidate_end = min(
                         max_hit_size_tokens,
                         num_chunks * tokens_per_chunk,
                     )
-                    initial_window = group_config.load_window_size_in_chunks(
-                        candidate_end
+                    # A drafter group reads a window ending at the request's
+                    # last token, never more than the plain window.
+                    request_tokens = req_status.req.num_tokens
+                    required_window = min(
+                        sliding_window_size_in_chunks,
+                        group_config.read_window_in_chunks(
+                            candidate_end, request_tokens
+                        )
+                        or sliding_window_size_in_chunks,
+                    )
+                    initial_window = group_config.read_window_in_chunks(
+                        candidate_end, request_tokens
                     )
                     assert initial_window is not None
                     num_hit_chunks = self._sliding_window_lookup(
@@ -808,8 +817,8 @@ class OffloadingConnectorScheduler(WriteBackBand, OffloadingParent):
                 self.config.kv_group_configs, req_status.group_states
             ):
                 tokens_per_chunk = group_config.tokens_per_chunk
-                sliding_window_size_in_chunks = group_config.load_window_size_in_chunks(
-                    num_computed_tokens + num_hit_tokens
+                sliding_window_size_in_chunks = group_config.read_window_in_chunks(
+                    num_computed_tokens + num_hit_tokens, req_status.req.num_tokens
                 )
                 offload_keys = group_state.offload_keys
                 num_chunks = cdiv(
@@ -1390,7 +1399,9 @@ class OffloadingConnectorScheduler(WriteBackBand, OffloadingParent):
             start_chunk_idx = local_tokens // group_config.tokens_per_chunk
             # Device blocks are not allocated yet: sparse groups load only
             # their window.
-            window = group_config.load_window_size_in_chunks(num_cached_tokens)
+            window = group_config.read_window_in_chunks(
+                num_cached_tokens, req_status.req.num_tokens
+            )
             if window is not None:
                 num_chunks = cdiv(num_cached_tokens, group_config.tokens_per_chunk)
                 start_chunk_idx = max(start_chunk_idx, num_chunks - window)
@@ -1610,6 +1621,26 @@ class OffloadingConnectorScheduler(WriteBackBand, OffloadingParent):
                 if not block.is_null and (sync_load or block.block_hash is None):
                     load_start_gpu_block_idx = i
                     break
+            # [B70] A drafter group backs blocks a little below what a hit
+            # reads (its window ends at the request's last token): load only
+            # from the chunk the read starts in, as lookup and stores size it.
+            read_start = (
+                group_config.manager_cls.hit_read_start(
+                    group_config.manager_config,
+                    num_cached_tokens,
+                    req_status.req.num_tokens,
+                )
+                if group_config.sliding_window_size_in_chunks is not None
+                else None
+            )
+            if read_start is not None:
+                load_start_gpu_block_idx = max(
+                    load_start_gpu_block_idx,
+                    min(
+                        read_start // tokens_per_chunk * self.config.blocks_per_chunk,
+                        num_gpu_blocks,
+                    ),
+                )
 
             assert num_locally_computed_tokens % tokens_per_block == 0
             num_pending_gpu_blocks = num_gpu_blocks - load_start_gpu_block_idx

@@ -274,7 +274,7 @@ def _finished(scheduler, keys_by_group):
         group_states=[SimpleNamespace(offload_keys=k) for k in keys_by_group],
         req_context=ctx,
         make_req_context=lambda *_args, **_kw: ctx,
-        req=SimpleNamespace(answer_tail=None),
+        req=SimpleNamespace(answer_tail=None, num_prompt_tokens=0),
     )
 
 
@@ -773,7 +773,8 @@ def test_a_member_leaving_the_gpu_makes_its_run_newest_in_the_pool(band):
 def _pin_chain(scheduler, monkeypatch, chain):
     monkeypatch.setattr(scheduler, "_run_tag", lambda by_group: chain[-1])
     monkeypatch.setattr(scheduler, "_restore_chain", lambda by_group, **kw: chain)
-    scheduler._pin_finished(SimpleNamespace(group_states=[]))
+    scheduler._pin_finished(SimpleNamespace(
+        group_states=[], req=SimpleNamespace(answer_tail=None, num_prompt_tokens=0)))
 
 
 def test_a_finished_run_is_pinned_until_the_band_copies_it(band, monkeypatch):
@@ -959,13 +960,14 @@ def test_restore_chain_without_state_keeps_only_the_sliding_window():
                            sliding_window_size_in_chunks=None)
     swa = SimpleNamespace(group_idx=1, tokens_per_chunk=tpc, manager_cls=FullAttentionManager,
                           sliding_window_size_in_chunks=2,
-                          load_window_size_in_chunks=lambda num_tokens: 2)
+                          load_window_size_in_chunks=lambda num_tokens: 2,
+                          read_window_in_chunks=lambda hit_tokens, request_tokens: 2)
     fake = SimpleNamespace(config=SimpleNamespace(kv_group_configs=[full, swa]),
                            _state_group_ids=frozenset(), _chain_ref_group=0)
-    fake._chain_at_depth = lambda by_group, depth: sched_mod.WriteBackBand._chain_at_depth(
-        fake, by_group, depth)
-    fake._point_keys = lambda by_group, boundary: sched_mod.WriteBackBand._point_keys(
-        fake, by_group, boundary)
+    fake._chain_at_depth = lambda by_group, depth, *a: sched_mod.WriteBackBand._chain_at_depth(
+        fake, by_group, depth, *a)
+    fake._point_keys = lambda by_group, boundary, *a: sched_mod.WriteBackBand._point_keys(
+        fake, by_group, boundary, *a)
     by_group = [[_hkey(i, g) for i in range(6)] for g in (0, 1)]
     chain = sched_mod.WriteBackBand._restore_chain(fake, by_group)
     assert chain[:4] == by_group[0][:4]

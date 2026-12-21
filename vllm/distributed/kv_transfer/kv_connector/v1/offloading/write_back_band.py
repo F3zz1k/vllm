@@ -278,6 +278,9 @@ class WriteBackBand:
         # The request's offload keys per group, kept per run so a run whose
         # chain broke (a member left the GPU uncopied) can be re-trimmed.
         self._run_by_group: dict[OffloadKey, list[list[OffloadKey]]] = {}
+        # Run tag -> the prompt length its windows are sized for (a drafter's
+        # window ends at the request's last token: read_window_in_chunks).
+        self._run_tokens: dict[OffloadKey, int] = {}
         # Per run, the keys of its older restore points (see WRITE_BACK_KEEP_POINTS).
         self._run_extras: dict[OffloadKey, set] = {}
         self._key_run: dict[OffloadKey, OffloadKey] = {}
@@ -739,17 +742,20 @@ class WriteBackBand:
             # group stored): never offered, so never refused every step.
             self._wb_counts["run_unrestorable_dropped"] += 1
             if not self._has_state_groups and self._wb_counts["run_unrestorable_dropped"] <= 3:
-                self._log_unrestorable(by_group)
+                self._log_unrestorable(by_group, req_status.req.num_prompt_tokens)
             return
         self._run_keys[tag] = chain
         self._run_extras[tag] = extras
         self._run_by_group[tag] = [list(keys) for keys in by_group]
+        self._run_tokens[tag] = req_status.req.num_prompt_tokens
         for key in chain:
             self._key_run[key] = tag
         while len(self._run_keys) > WRITE_BACK_MAX_RUNS:
             self._drop_run(next(iter(self._run_keys)))
 
-    def _log_unrestorable(self, by_group: list[list[OffloadKey]]) -> None:
+    def _log_unrestorable(
+        self, by_group: list[list[OffloadKey]], request_tokens: int
+    ) -> None:
         """Why a run without recurrent state has no restorable depth: per group
         its key count, chunk size and, at the deepest full-attention depth,
         how many window keys neither the pool nor the GPU holds."""
@@ -757,7 +763,7 @@ class WriteBackBand:
         ref = self._chain_ref_group
         depth = 0 if ref is None else len(by_group[ref]) * configs[ref].tokens_per_chunk
         missing = [
-            k for k in self._point_keys(by_group, depth) if depth
+            k for k in self._point_keys(by_group, depth, request_tokens) if depth
             and k not in self._pool_has and not self._gpu_has(k)
         ]
         logger.warning(
@@ -790,7 +796,12 @@ class WriteBackBand:
         when it was stored, e.g. a tail the next turn was reading) are carried
         as older restore points, so a re-record never drops them."""
         have = lambda k: k in self._pool_has or self._gpu_has(k)  # noqa: E731
-        chain = self._restore_chain(by_group, have=have, extras=extras)
+        chain = self._restore_chain(
+            by_group,
+            have=have,
+            extras=extras,
+            request_tokens=req_status.req.num_prompt_tokens,
+        )
         tail_pos: dict[OffloadKey, int] = {}
         tail = req_status.req.answer_tail if self.config.answer_tail_offload else None
         if tail is not None:
@@ -862,6 +873,7 @@ class WriteBackBand:
         old = self._run_keys.pop(tag, None)
         self._run_by_group.pop(tag, None)
         self._run_extras.pop(tag, None)
+        self._run_tokens.pop(tag, None)
         if old is not None:
             for key in old:
                 if self._key_run.get(key) == tag:
@@ -918,6 +930,7 @@ class WriteBackBand:
                 have=lambda k: k in self._pool_has
                 or self._storable_free_block(k, config_idx_by_group) is not None,
                 extras=trimmed_extras,
+                request_tokens=self._run_tokens.get(tag),
             )
             if not chain:
                 break
@@ -967,6 +980,7 @@ class WriteBackBand:
         limit: int | None = None,
         have: Callable[[OffloadKey], bool] | None = None,
         extras: set | None = None,
+        request_tokens: int | None = None,
     ) -> list[OffloadKey]:
         """The keys a restore of this conversation reads, root first.
 
@@ -1001,9 +1015,9 @@ class WriteBackBand:
             for i in range(len(by_group[ref]) - 1, -1, -1):
                 depth = (i + 1) * ref_tpc
                 if have is None or all(
-                    have(k) for k in self._point_keys(by_group, depth)
+                    have(k) for k in self._point_keys(by_group, depth, request_tokens)
                 ):
-                    return self._chain_at_depth(by_group, depth)
+                    return self._chain_at_depth(by_group, depth, request_tokens)
             return []
         if ref is None or not by_group[ref]:
             return []
@@ -1024,7 +1038,7 @@ class WriteBackBand:
                 break
         if not depth:
             return []
-        chain = self._chain_at_depth(by_group, depth)
+        chain = self._chain_at_depth(by_group, depth, request_tokens)
         if WRITE_BACK_KEEP_POINTS > 0:
             seen = set(chain)
             kept = 0
@@ -1035,7 +1049,7 @@ class WriteBackBand:
                     have is not None and self._states_present(by_group, boundary, have)
                 ):
                     continue
-                for key in self._point_keys(by_group, boundary):
+                for key in self._point_keys(by_group, boundary, request_tokens):
                     if key not in seen:
                         seen.add(key)
                         chain.append(key)
@@ -1047,7 +1061,10 @@ class WriteBackBand:
         return chain
 
     def _chain_at_depth(
-        self, by_group: list[list[OffloadKey]], depth: int
+        self,
+        by_group: list[list[OffloadKey]],
+        depth: int,
+        request_tokens: int | None = None,
     ) -> list[OffloadKey]:
         """The keys a restore at ``depth`` reads, root first: full attention up
         to depth, the sliding window ending there, and the state keys there."""
@@ -1060,7 +1077,7 @@ class WriteBackBand:
             if _holds_state(config):
                 first = end - 1
             elif config.sliding_window_size_in_chunks is not None:
-                window = config.load_window_size_in_chunks(depth) or end
+                window = config.read_window_in_chunks(depth, request_tokens) or end
                 first = max(0, end - window)
             else:
                 first = 0
@@ -1073,7 +1090,12 @@ class WriteBackBand:
             if first <= i < end
         ]
 
-    def _point_keys(self, by_group: list[list[OffloadKey]], boundary: int) -> list[OffloadKey]:
+    def _point_keys(
+        self,
+        by_group: list[list[OffloadKey]],
+        boundary: int,
+        request_tokens: int | None = None,
+    ) -> list[OffloadKey]:
         """What a restore at ``boundary`` reads besides the attention prefix a
         deeper chain already holds: the state keys there and the sliding
         window ending there."""
@@ -1088,7 +1110,7 @@ class WriteBackBand:
             if _holds_state(config):
                 keys.append(by_group[idx][end - 1])
             elif config.sliding_window_size_in_chunks is not None:
-                window = config.load_window_size_in_chunks(boundary) or end
+                window = config.read_window_in_chunks(boundary, request_tokens) or end
                 keys.extend(by_group[idx][max(0, end - window):end])
         return keys
 
