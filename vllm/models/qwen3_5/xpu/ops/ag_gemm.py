@@ -167,6 +167,14 @@ class Fp8BlockAgGemm(AgGemm):
             and _has_pipelined_all_gather()
         )
 
+    def __call__(self, x: torch.Tensor, num_tokens: int) -> torch.Tensor:
+        # b70: a layer requantized to per-channel W8A16 at load
+        # (VLLM_XPU_FP8_BLOCK_TO_CHANNEL) has no block scale left, so
+        # `apply_block_scaled_mm` cannot run it; the linear's own forward can.
+        if getattr(self.linear, "_xpu_w8a16_scale_attr", None) is not None:
+            return AgGemm._unfused(self, x, num_tokens)
+        return super().__call__(x, num_tokens)
+
     def _shard_inputs(self, x: torch.Tensor):
         """The layer params and the per-rank tensors to all-gather:
         `[x_q, x_scale]` for W8A8 kernels, `[x]` for weight-only ones."""
