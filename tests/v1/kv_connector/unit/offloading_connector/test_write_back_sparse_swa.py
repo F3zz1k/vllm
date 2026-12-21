@@ -19,6 +19,7 @@ from tests.v1.kv_connector.unit.utils import EOS_TOKEN_ID
 from vllm.platforms import current_platform
 from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
 from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.kv_offload.base import LookupResult
 
 SPEC = dict(num_kv_heads=1, head_size=1, dtype=torch.float32)
 
@@ -75,3 +76,42 @@ def test_band_keeps_a_restorable_run_for_sparse_swa_without_state(
     print("band counts", {k: v for k, v in counts.items() if v})
     assert counts.get("run_unrestorable_dropped", 0) == 0, counts
     assert band._run_keys, "the finished request left no run for the band to write"
+
+
+def test_sparse_swa_drafter_window_is_stored_and_looked_up(request_runner, monkeypatch):
+    """A resend restores at the replay boundary: the lookup asks for the
+    drafter window ending at the request's last token, which is what the GPU
+    cached and stored, not the plain window ending at the hit (one chunk
+    further back, never cached)."""
+    monkeypatch.setattr(
+        type(current_platform), "support_hybrid_kv_cache", classmethod(lambda cls: True)
+    )
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=400,
+        async_scheduling=False,
+        kv_cache_groups=_groups(4),
+        retention_interval=0,
+    )
+    prompt = list(range(100))  # replay boundary 99 -> hit 96
+    # Full attention 0-5; SWA window 2 chunks ending at 96; drafter blocks from
+    # (100 - reach 31) // 4 = 17 up to 96 // 4.
+    expected = (
+        *[(0, i) for i in range(6)],
+        (1, 4),
+        (1, 5),
+        *[(2, i) for i in range(17, 24)],
+    )
+    store = lambda keys, req_context, trigger, **_: generate_store_output(keys)  # noqa: E731
+    runner.new_request(token_ids=prompt)
+    runner.manager.prepare_store.side_effect = store
+    runner.run(decoded_tokens=[0])
+    runner.manager.prepare_store.side_effect = store
+    runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_stored=expected)
+
+    runner.scheduler.reset_prefix_cache()
+    runner.new_request(token_ids=prompt)
+    runner.manager.lookup.side_effect = lambda key, ctx: (
+        LookupResult.HIT if (key, 0) in runner.offloaded else LookupResult.MISS
+    )
+    runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_loaded=expected)

@@ -1115,6 +1115,16 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         return params.sliding_window - 1 + params.extra_retained_tokens
 
     @classmethod
+    def hit_read_start(
+        cls, config: ManagerConfig, hit_tokens: int, request_tokens: int
+    ) -> int | None:
+        """[B70] First token a prefix hit at `hit_tokens` reads for a request of
+        `request_tokens` tokens, when that depends on the request; None when the
+        hit reads the window ending at the hit (`sliding_window_reach`). KV
+        offloading sizes the windows it stores and looks up from this."""
+        return None
+
+    @classmethod
     def max_admission_blocks(
         cls,
         config: ManagerConfig,
@@ -1667,6 +1677,16 @@ class DFlashSlidingWindowManager(_TailBackedSlidingWindowManager):
     def _num_unbacked_leading_blocks(self, num_tokens_main_model: int) -> int:
         # Draft steps read only from the tail below the target tokens.
         return max(num_tokens_main_model - self.tail_tokens, 0) // self.block_size
+
+    @classmethod
+    def hit_read_start(
+        cls, config: ManagerConfig, hit_tokens: int, request_tokens: int
+    ) -> int | None:
+        # The window ends at the request's last token, not at the hit; the
+        # sparse retention mask caches exactly these blocks.
+        return min(
+            max(request_tokens - cls.sliding_window_reach(config), 0), hit_tokens
+        )
 
     @classmethod
     def find_longest_cache_hit(

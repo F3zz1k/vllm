@@ -67,6 +67,25 @@ class GroupOffloadConfig(NamedTuple):
     def manager_cls(self) -> type[SingleTypeKVCacheManager]:
         return self.manager_config.manager_cls
 
+    def read_window_in_chunks(
+        self, hit_tokens: int, request_tokens: int | None
+    ) -> int | None:
+        """[B70] Chunks a hit at `hit_tokens` reads for a request of
+        `request_tokens` tokens: `load_window_size_in_chunks`, narrowed for a
+        manager whose window ends at the request's last token instead of the
+        hit (a DFlash drafter). The GPU caches only those chunks under sparse
+        retention, so a wider window would never be complete."""
+        window = self.load_window_size_in_chunks(hit_tokens)
+        if window is None or request_tokens is None:
+            return window
+        start = self.manager_cls.hit_read_start(
+            self.manager_config, hit_tokens, request_tokens
+        )
+        if start is None:
+            return window
+        tpc = self.tokens_per_chunk
+        return max(1, min(window, cdiv(hit_tokens, tpc) - start // tpc))
+
     def load_window_size_in_chunks(self, num_tokens: int) -> int | None:
         window = self.sliding_window_size_in_chunks
         config = self.manager_config
