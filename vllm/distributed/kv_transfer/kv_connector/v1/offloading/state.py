@@ -78,13 +78,21 @@ class GroupOffloadConfig(NamedTuple):
         window = self.load_window_size_in_chunks(hit_tokens)
         if window is None or request_tokens is None:
             return window
-        start = self.manager_cls.hit_read_start(
-            self.manager_config, hit_tokens, request_tokens
-        )
+        start = self.hit_read_start(hit_tokens, request_tokens)
         if start is None:
             return window
         tpc = self.tokens_per_chunk
         return max(1, min(window, cdiv(hit_tokens, tpc) - start // tpc))
+
+    def hit_read_start(self, hit_tokens: int, request_tokens: int) -> int | None:
+        """[B70] The sliding-window manager's request-relative read start
+        (SlidingWindowManager.hit_read_start); None for any other manager
+        (full attention, Mamba, chunked local)."""
+        if not isinstance(self.manager_config.params, SlidingWindowManager.Params):
+            return None
+        return self.manager_cls.hit_read_start(
+            self.manager_config, hit_tokens, request_tokens
+        )
 
     def load_window_size_in_chunks(self, num_tokens: int) -> int | None:
         window = self.sliding_window_size_in_chunks
