@@ -1624,14 +1624,8 @@ class OffloadingConnectorScheduler(WriteBackBand, OffloadingParent):
             # [B70] A drafter group backs blocks a little below what a hit
             # reads (its window ends at the request's last token): load only
             # from the chunk the read starts in, as lookup and stores size it.
-            read_start = (
-                group_config.manager_cls.hit_read_start(
-                    group_config.manager_config,
-                    num_cached_tokens,
-                    req_status.req.num_tokens,
-                )
-                if group_config.sliding_window_size_in_chunks is not None
-                else None
+            read_start = group_config.hit_read_start(
+                num_cached_tokens, req_status.req.num_tokens
             )
             if read_start is not None:
                 load_start_gpu_block_idx = max(
