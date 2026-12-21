@@ -738,6 +738,8 @@ class WriteBackBand:
             # Nothing a restore could read (no boundary with every state
             # group stored): never offered, so never refused every step.
             self._wb_counts["run_unrestorable_dropped"] += 1
+            if not self._has_state_groups and self._wb_counts["run_unrestorable_dropped"] <= 3:
+                self._log_unrestorable(by_group)
             return
         self._run_keys[tag] = chain
         self._run_extras[tag] = extras
@@ -746,6 +748,33 @@ class WriteBackBand:
             self._key_run[key] = tag
         while len(self._run_keys) > WRITE_BACK_MAX_RUNS:
             self._drop_run(next(iter(self._run_keys)))
+
+    def _log_unrestorable(self, by_group: list[list[OffloadKey]]) -> None:
+        """Why a run without recurrent state has no restorable depth: per group
+        its key count, chunk size and, at the deepest full-attention depth,
+        how many window keys neither the pool nor the GPU holds."""
+        configs = self.config.kv_group_configs
+        ref = self._chain_ref_group
+        depth = 0 if ref is None else len(by_group[ref]) * configs[ref].tokens_per_chunk
+        missing = [
+            k for k in self._point_keys(by_group, depth) if depth
+            and k not in self._pool_has and not self._gpu_has(k)
+        ]
+        logger.warning(
+            "Write-back band: run without recurrent state is unrestorable: "
+            "ref group %s, depth %d, groups %s (group_idx:keys/tokens_per_chunk/"
+            "window), %d of the window keys at that depth missing (first groups %s), "
+            "GPU pool bound %s.",
+            ref, depth,
+            [
+                f"{c.group_idx}:{len(k)}/{c.tokens_per_chunk}/"
+                f"{c.sliding_window_size_in_chunks}"
+                for c, k in zip(configs, by_group)
+            ],
+            len(missing),
+            sorted({int.from_bytes(bytes(k)[-4:], "big") for k in missing})[:5],
+            self._gpu_block_pool is not None,
+        )
 
     def _finished_chain(
         self,
