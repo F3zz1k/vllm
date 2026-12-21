@@ -3571,7 +3571,14 @@ class VllmConfig:
         ec_config = self.ec_transfer_config
         kv_config = self.kv_transfer_config
         is_ec_consumer = ec_config is not None and ec_config.is_ec_consumer
-        is_kv_consumer = kv_config is not None and kv_config.is_kv_consumer
+        # OffloadingConnector moves this instance's own KV to and from host memory: it never receives
+        # another instance's prefill, so it must not switch on the P/D consumer's embedding inputs
+        # (those turn a modality limited to 0 into an embedding-only one and size the encoder cache for it).
+        is_kv_consumer = (
+            kv_config is not None
+            and kv_config.is_kv_consumer
+            and kv_config.kv_connector != "OffloadingConnector"
+        )
         # Derived, so overwrite unconditionally rather than honouring a value
         # that was set by hand.
         # A language-model-only KV consumer (text-only P/D) stays text-only

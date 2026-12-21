@@ -67,6 +67,35 @@ _STAGED_FIELDS = ("w13", "w2", "gemm1_wei_scales", "gemm2_wei_scales")
 _IMPL_BUILDS = itertools.count(1)
 
 
+@triton.jit
+def _tanh_clamp_kernel(x_ptr, n, limit, inv_limit, BLOCK: tl.constexpr):
+    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n
+    z = tl.load(x_ptr + offs, mask=mask).to(tl.float32) * inv_limit
+    # tanh(z) = 1 - 2 / (exp(2z) + 1): exact limits at +-inf, fp32 error far below the bf16 store.
+    t = 1.0 - 2.0 / (tl.exp(2.0 * z) + 1.0)
+    tl.store(x_ptr + offs, (limit * t).to(x_ptr.dtype.element_ty), mask=mask)
+
+
+def tanh_clamp_(x: torch.Tensor, limit: float) -> None:
+    """In place x = limit * tanh(x / limit), computed in fp32 and stored in x's dtype: the clamp of
+    CLAMPED_RELU2_NO_MUL in one read and one write (the unfused torch ops cost ~12x more on large batches)."""
+    assert x.is_contiguous()
+    n = x.numel()
+    if n == 0:
+        return
+    block = 4096
+    _tanh_clamp_kernel[(triton.cdiv(n, block),)](x, n, float(limit), 1.0 / float(limit), BLOCK=block)
+
+
+def _kernel_activation(activation: MoEActivation) -> MoEActivation:
+    """The activation the XPU fused MoE kernel runs: CLAMPED_RELU2_NO_MUL runs as RELU2_NO_MUL with its tanh clamp
+    applied in the activation hook (`XPUExperts._relu2_clamp_hooks`)."""
+    if activation == MoEActivation.CLAMPED_RELU2_NO_MUL:
+        return MoEActivation.RELU2_NO_MUL
+    return activation
+
+
 def staged_impl(impl: "XpuFusedMoe", num_tokens: int, slot: str) -> "XpuFusedMoe":
     """``impl``, or a shallow copy that reads its UVA-offloaded weights and
     scales from the offloader's staging buffers for this step
@@ -731,6 +760,7 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             MoEActivation.GELU_TANH,
             MoEActivation.SWIGLUOAI,
             MoEActivation.RELU2_NO_MUL,
+            MoEActivation.CLAMPED_RELU2_NO_MUL,
         ]
 
     @staticmethod
@@ -782,7 +812,7 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             w2_scales=self.w2_scale,
             w2_bias=self.w2_bias,
             n_experts_per_token=topk,
-            activation=activation.value,
+            activation=_kernel_activation(activation).value,
             num_experts=self.moe_config.num_local_experts,
             ep_rank=self.moe_config.ep_rank,
             ep_size=self.moe_config.ep_size,
@@ -825,7 +855,7 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             w2,
             self.w2_scale,
             topk,
-            self.moe_config.activation.value,
+            _kernel_activation(self.moe_config.activation).value,
             self.gemm1_clamp_limit,
         )
 
@@ -965,6 +995,8 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 raise NotImplementedError(
                     "XPU MoE LoRA does not run on tiered experts."
                 )
+            if self._relu2_clamp_hooks():
+                raise NotImplementedError("XPU tiered experts do not run CLAMPED_RELU2_NO_MUL.")
             self._apply_tiered(output, hidden_states, w1, w2, topk_weights, topk_ids)
             return
         if self.fused_moe_impl is None or (
@@ -1009,6 +1041,11 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         hooks = self._lora_apply_hooks(
             hidden_states, w1, w2, topk_weights, topk_ids, expert_map
         )
+        clamp = self._relu2_clamp_hooks()
+        if clamp:
+            if hooks:
+                raise NotImplementedError("XPU MoE LoRA does not run with CLAMPED_RELU2_NO_MUL.")
+            hooks = clamp
         if self.moe_config.ep_size > 1 and self._combine_mode(a1q_scale) == "exact":
             captured = _Captured()
             impl.apply(
@@ -1018,6 +1055,7 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 topk_ids=topk_ids,
                 a1q_scale=a1q_scale,
                 output_hook=captured,
+                **self._relu2_clamp_hooks(),
                 **self.impl_apply_kwargs,
                 **ep_kwargs,
             )
@@ -1327,6 +1365,24 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             host_out = cpu.finish(pending, output.device)
             if host_out is not None:
                 output.add_(host_out)
+
+    def _relu2_clamp_hooks(self) -> dict[str, Callable[..., None]]:
+        """CLAMPED_RELU2_NO_MUL (Mistral 5) on the kernel's RELU2_NO_MUL: the tanh clamp runs on the GEMM1 output
+        in the activation hook (before the kernel's activation), rounded to the output dtype as the reference
+        `apply_moe_activation` does, so relu(clamped)^2 matches it. {} for every other activation."""
+        if self.moe_config.activation != MoEActivation.CLAMPED_RELU2_NO_MUL:
+            return {}
+        limit = self.moe_config.activation_clamped_relu2_limit
+        assert limit is not None, "CLAMPED_RELU2_NO_MUL requires activation_clamped_relu2_limit"
+        limit = float(limit)
+
+        def clamp(gemm1_output: torch.Tensor, row_map: torch.Tensor) -> None:
+            if gemm1_output.is_contiguous():
+                tanh_clamp_(gemm1_output, limit)
+            else:
+                gemm1_output.copy_((limit * torch.tanh(gemm1_output.float() / limit)).to(gemm1_output.dtype))
+
+        return {"activation_hook": clamp}
 
     def _lora_apply_hooks(
         self,

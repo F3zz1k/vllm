@@ -87,7 +87,9 @@ class XPUMxFp8LinearKernel(Mxfp8LinearKernel):
             assert isinstance(x, torch.Tensor)
             out_dtype = x.dtype
             out_shape = x.shape[:-1] + (layer.weight.shape[0],)
-            x_fp8, x_scale = quant_mxfp8(x.reshape(-1, x.shape[-1]))
+            # The quantiser needs a contiguous input; a caller may pass a column slice
+            # (Mistral 5 MTP shards its concatenated inputs per TP rank).
+            x_fp8, x_scale = quant_mxfp8(x.reshape(-1, x.shape[-1]).contiguous())
         # Weight is [N, K]; .t() gives a [K, N] view without copying.
         # Scale is stored as [N, K//32]; .t() recovers the contiguous
         # [K//32, N] buffer that oneDNN expects.
