@@ -39,7 +39,11 @@ import numpy as np
 import regex as re
 import torch
 
-from vllm.distributed.eplb.expert_weights import StoreBackedWeight, TieredExpertWeight
+from vllm.distributed.eplb.expert_weights import (
+    CachedExpertWeight,
+    StoreBackedWeight,
+    TieredExpertWeight,
+)
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.xpu_expert_temperature import (
     CLASS_KEYS,
@@ -56,6 +60,7 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.xpu_cpu_experts import (
         CpuExpertRuntime,
     )
+    from vllm.model_executor.layers.fused_moe.xpu_expert_cache import CacheOptions
     from vllm.model_executor.offloader.expert_tier_map import (
         PreparedMove,
         StreamOps,
@@ -783,6 +788,8 @@ class ExpertTiers:
     rows of the pinned tensors, in slot order. With one (``store``), a slot's
     tier and row are state of :attr:`placement` and the maps the kernels read
     are rewritten in place; see :meth:`prepare_move` and :meth:`commit_move`.
+    With ``cache`` (never with a store) both sides have spare rows and the
+    expert cache (``xpu_expert_cache``) rewrites the maps.
     """
 
     def __init__(
@@ -795,8 +802,12 @@ class ExpertTiers:
         store: StoreBinding | None = None,
         num_pinned: int | None = None,
         expert_format: ExpertFormat = GPTQ_INT4,
+        cache: "CacheOptions | None" = None,
     ):
         assert 0 < num_fast < num_local
+        assert cache is None or store is None
+        self.cache = cache
+        self._cache_rows = 0 if cache is None else cache.spare_rows
         self.layer_name = layer_name
         # The parameter names and loaded axis order of the method's experts.
         self.expert_format = expert_format
@@ -930,8 +941,15 @@ class ExpertTiers:
         load size needs; laid out again at run time with pinned_release."""
         if self._pool_rows is not None:
             return self._pool_rows
-        spare = 0 if self.store_binding is None else self.store_binding.spare_rows
+        b = self.store_binding
+        spare = self._cache_rows if b is None else b.spare_rows
         return self.num_pinned + spare + self.promote_rows + self._extra_pool_rows
+
+    @property
+    def card_rows(self) -> int:
+        """Rows of the layer's device parameters: the fast slots, then the
+        expert cache's spare rows."""
+        return self.num_fast + self._cache_rows
 
     @property
     def fills_from_store(self) -> bool:
@@ -950,7 +968,7 @@ class ExpertTiers:
             if (
                 name not in _EXPERT_PARAMS
                 or param.ndim == 0
-                or param.shape[0] != self.num_fast
+                or param.shape[0] != self.card_rows
             ):
                 continue
             twin = torch.nn.Parameter(
@@ -1013,7 +1031,7 @@ class ExpertTiers:
             self._layer_ref = None
         device: torch.device = getattr(layer, "w13_weight").device  # noqa: B009
         binding = self.store_binding
-        rows = self.num_pool_rows if binding is not None else None
+        rows = self.num_pool_rows
         fmt = self.expert_format
         if self.fills_from_store:
             # No twins: the host tier's rows come from the store, in the shape
@@ -1034,8 +1052,8 @@ class ExpertTiers:
                 ("w13", "w2"), fmt.weights, fmt.scales
             ):
                 if fmt is MXFP4:
-                    self.slow[key] = _pin(twins.pop(weight_name).data)
-                    self.slow[f"{key}_scales"] = _pin(twins.pop(scales_name).data)
+                    self.slow[key] = _pin(twins.pop(weight_name).data, rows)
+                    self.slow[f"{key}_scales"] = _pin(twins.pop(scales_name).data, rows)
                     continue
                 self.slow[key] = _repack_int4_pinned(
                     twins.pop(weight_name).data, device, rows, k_first=fmt.k_first
@@ -1063,6 +1081,8 @@ class ExpertTiers:
             self.slow_views[key] = view
         fast_map, slow_map = _slot_maps(self.local_of, self.num_global, self.num_fast)
         self.fast_map, self.slow_map = fast_map.to(device), slow_map.to(device)
+        if self.cache is not None:
+            self._check_views_alias()
         if binding is not None:
             self._check_views_alias()
             from vllm.model_executor.offloader.expert_tier_map import (
@@ -1814,7 +1834,7 @@ class ExpertTiers:
         return stats
 
     def _check_views_alias(self) -> None:
-        """With a store, host threads write the pool rows into the pinned
+        """With a store or the cache, pool rows are written through the pinned
         tensors and the kernels read them through the device views: the two
         must be the same memory. A view made over a copy (memory the
         accelerator does not take as pinned is copied first) would serve the
@@ -1838,7 +1858,7 @@ class ExpertTiers:
                     "reads in place"
                 )
         logger.info_once(
-            "Expert store tiers: the device views of the pool rows are the "
+            "Expert tiers: the device views of the pool rows are the "
             "pinned rows themselves (a byte per tensor written on the host "
             "and read back through the view)."
         )
@@ -1969,7 +1989,7 @@ class ExpertTiers:
                 w2=w2,
                 w2_scales=w2_scale,
                 w2_bias=None,
-                num_experts=self.num_fast,
+                num_experts=self.card_rows,
                 expert_map=self.fast_map,
                 **common,
             )
@@ -2169,6 +2189,12 @@ class ExpertTiers:
             self._fast_capacity,
         )
 
+    def fast_rows_tensors(self) -> list[torch.Tensor]:
+        """The fast kernel's tensors, in the order of :attr:`slow`."""
+        assert self._impls is not None, "the impls are built at weight processing"
+        by_key = {key: getattr(self._impls[0], field) for field, key in _TIER_FIELDS}
+        return [by_key[key] for key in self.slow]
+
     def eplb_weights(self) -> list[TieredExpertWeight]:
         """The tensors the two impls read, as EPLB's per-slot rows."""
         assert self._impls is not None, "the impls are built at weight processing"
@@ -2200,6 +2226,8 @@ class ExpertTiers:
                 # view owns the host tensor): a relayout swaps it out.
                 self._eplb_parts.append(weakref.ref(weight))
                 weights.append(weight)
+            elif self.cache is not None:
+                weights.append(CachedExpertWeight(parts, self))
             else:
                 weights.append(TieredExpertWeight(parts, self.on_rows_written))
         return weights
@@ -3120,6 +3148,7 @@ def maybe_tier(
         binding,
         num_pinned=num_pinned,
         expert_format=expert_format,
+        cache=config.uva.expert_cache_options(),
     )
 
 

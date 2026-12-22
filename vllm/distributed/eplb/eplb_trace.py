@@ -30,7 +30,9 @@ sampled steps; the meta record says how many.
 The loads are the counts of this rank before EPLB's all-reduce, so each rank
 writes its own files, `<trace_path>.rank<R>` (the newest) and, rotated,
 `<trace_path>.rank<R>.<n>` (n = 1, 2, ... oldest first); a reader that wants
-the global load adds the ranks record by record (same `step`).
+the global load adds the ranks record by record (same `step`). Prefill tokens
+count like decode tokens, except with the expert cache
+(`--cpu-offload-expert-cache`), which has decode tokens counted only.
 
 File format (append-only, one file per rank and segment):
 

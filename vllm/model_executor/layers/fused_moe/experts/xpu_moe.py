@@ -1170,10 +1170,23 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         on which tier holds which expert (the per-tier sums round each tier's
         part and the CPU's part to bf16 and add them in bf16). Setting the
         variable (split included) takes that mode as before; without the
-        CPU tier nothing changes."""
-        if cpu is None or self.combine_explicit or self.combine_mode != "split":
+        CPU tier nothing changes. The expert cache moves experts between the
+        tiers by timing, so it takes "rank" too, and refuses without it."""
+        if self.combine_explicit or self.combine_mode != "split":
             return self._combine_mode()
+        cached = self.tiers is not None and self.tiers.cache is not None
+        if cpu is None and not cached:
+            return "split"
         why = self._combine_refusal("rank")
+        if cached:
+            if why is not None:
+                raise ValueError(
+                    "--cpu-offload-expert-cache: which tier an expert is in "
+                    "depends on timing, and the sum that does not depend on the "
+                    f"tier is not available ({why}); VLLM_XPU_MOE_COMBINE=split "
+                    "accepts results that vary in the last bits"
+                )
+            return "rank"
         if why is not None:
             logger.warning_once(
                 "XPU MoE with experts computed on the CPU: the routed sum stays "

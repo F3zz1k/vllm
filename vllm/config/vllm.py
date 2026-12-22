@@ -1804,6 +1804,40 @@ class VllmConfig:
                 uva.cpu_offload_gb,
             )
 
+    def _verify_expert_cache(self) -> None:
+        """``--cpu-offload-expert-cache`` moves the experts of the pinned tiers
+        itself: nothing else may place them or address their rows."""
+        uva = self.offload_config.uva
+        if not uva.cpu_offload_expert_cache:
+            return
+        eplb = self.parallel_config.eplb_config
+        store = self.expert_store_config
+        problems = {
+            "needs --cpu-offload-per-expert and --cpu-offload-gb": (
+                not uva.cpu_offload_per_expert or uva.cpu_offload_gb <= 0
+            ),
+            "needs --enable-eplb": not self.parallel_config.enable_eplb,
+            "moves the experts itself: set rebalance to false in --eplb-config": (
+                eplb.rebalance
+            ),
+            "does not use saved loads: drop state_path and seed_path from "
+            "--eplb-config": eplb.state_path is not None or eplb.seed_path is not None,
+            "counts every step: drop trace_sample from --eplb-config": (
+                eplb.trace_sample is not None
+            ),
+            "does not work with --expert-store-config, which moves the experts "
+            "from its drive": store is not None and store.enabled,
+            "does not work with elastic expert parallelism": (
+                self.parallel_config.enable_elastic_ep
+            ),
+            "does not work with sleep mode, which moves the device rows": (
+                self.model_config is not None and self.model_config.enable_sleep_mode
+            ),
+        }
+        for problem, found in problems.items():
+            if found:
+                raise ValueError(f"--cpu-offload-expert-cache {problem}")
+
     def _split_graphs_for_cpu_experts(self) -> None:
         """With experts computed on the CPU the MoE op waits for the host in
         the middle of the layer, which a replayed graph cannot do. Decided
@@ -1986,6 +2020,7 @@ class VllmConfig:
                 self.parallel_config, self.offload_config
             )
         self._verify_cpu_experts()
+        self._verify_expert_cache()
 
         self._check_supports_watermarking()
         # Models may have supplied their own DCP defaults above; anything still

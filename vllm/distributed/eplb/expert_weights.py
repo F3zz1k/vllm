@@ -209,6 +209,28 @@ class StoreBackedWeight(TieredExpertWeight):
         raise self._by_slot("rows_written")
 
 
+class CachedExpertWeight(TieredExpertWeight):
+    """A tiered expert tensor of a layer under the expert cache
+    (``xpu_expert_cache``), which moves experts between the parts while
+    serving: slot ``s`` is not row ``s`` of a part, so EPLB may read shapes and
+    sizes from it but not its rows."""
+
+    def __init__(self, parts: Sequence[torch.Tensor], tiers: Any):
+        super().__init__(parts)
+        self.tiers = tiers
+
+    def view(self, dtype: torch.dtype) -> "CachedExpertWeight":
+        return CachedExpertWeight([p.view(dtype) for p in self.parts], self.tiers)
+
+    def _refuse(self, *_: Any) -> Any:
+        raise RuntimeError(
+            "the expert cache places the rows of this layer: they are not "
+            "addressable by slot, and EPLB cannot move its experts"
+        )
+
+    tier_of = __getitem__ = rows_written = _refuse
+
+
 ExpertWeight = torch.Tensor | TieredExpertWeight
 
 

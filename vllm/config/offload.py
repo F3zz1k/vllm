@@ -3,11 +3,14 @@
 """Configuration for model weight offloading."""
 
 import warnings
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import Field, field_validator, model_validator
 
 from vllm.config.utils import CompileFactors, config, get_compile_factors
+
+if TYPE_CHECKING:
+    from vllm.model_executor.layers.fused_moe.xpu_expert_cache import CacheOptions
 
 OffloadBackend = Literal["auto", "uva", "prefetch"]
 
@@ -89,6 +92,30 @@ class UVAOffloadConfig:
     the next layer's weights on a side stream while the current layer's
     experts kernel runs."""
 
+    cpu_offload_expert_cache: bool = False
+    """With `cpu_offload_per_expert`, let the tiers follow the session: each
+    rank counts the experts its decode steps call and exchanges, beside the
+    running steps, the most called experts in host memory for the least called
+    ones on the device. A step that needs an expert still in host memory reads
+    it there. Needs `--eplb-config '{"rebalance": false}'` (this moves the
+    experts, not EPLB) and libl0copy.so preloaded. Which tier an expert is in
+    then depends on timing, so the experts' outputs are summed independently of
+    it (VLLM_XPU_MOE_COMBINE=rank) unless that variable is set."""
+    cpu_offload_cache_swaps: int = Field(default=8, ge=1)
+    """Expert cache: the most experts exchanged per step and rank, at most one
+    per layer. Each costs two copies of an expert over the bus."""
+    cpu_offload_cache_half_life: float = Field(default=64.0, gt=0)
+    """Expert cache: decode steps after which a call counts half."""
+    cpu_offload_cache_spare_rows: int = Field(default=2, ge=1)
+    """Expert cache: spare expert rows per layer, in device memory and in
+    pinned host memory each, on top of `cpu_offload_gb`. An exchange takes one
+    of each until the steps queued before it have finished."""
+    cpu_offload_cache_checksum: bool = True
+    """Expert cache: check an expert's bytes in host memory against its
+    checksum from load time before it moves to the device and after it came
+    from there. An expert in host memory has no other copy, and host memory
+    without ECC can flip bits."""
+
     @field_validator("cpu_offload_stage_min_tokens", mode="before")
     @classmethod
     def _parse_auto(cls, value: Any) -> Any:
@@ -114,7 +141,23 @@ class UVAOffloadConfig:
                 # acts inside the opaque moe_forward op; the graph split it
                 # asks for is part of the compilation config's own factors
                 "cpu_offload_pinned_gb",
+                "cpu_offload_cache_swaps",
+                "cpu_offload_cache_half_life",
+                "cpu_offload_cache_checksum",
             },
+        )
+
+    def expert_cache_options(self) -> "CacheOptions | None":
+        """The expert cache's settings, or None when it is off."""
+        if not self.cpu_offload_expert_cache:
+            return None
+        from vllm.model_executor.layers.fused_moe.xpu_expert_cache import CacheOptions
+
+        return CacheOptions(
+            swaps=self.cpu_offload_cache_swaps,
+            half_life=self.cpu_offload_cache_half_life,
+            spare_rows=self.cpu_offload_cache_spare_rows,
+            checksum=self.cpu_offload_cache_checksum,
         )
 
     def host_experts_on(self) -> bool:

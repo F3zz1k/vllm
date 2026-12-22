@@ -687,6 +687,9 @@ class EplbState:
                 rotate_bytes=eplb_config.trace_rotate_mb << 20,
                 keep=eplb_config.trace_keep,
             )
+        self._expert_cache: Any = None
+        """Moves this rank's experts between the card and host memory by the
+        load of each step (`--cpu-offload-expert-cache`)."""
         self.is_async: bool = False
         """
         The flag indicates whether the EPLB is running in async mode.
@@ -1077,6 +1080,16 @@ class EplbState:
         if self._trace is not None:
             model_state.map_change_hook = self._trace.before_map_change
         self.model_states[hash_config_cached(model_config)] = model_state
+        tiers = [getattr(ws[0], "tiers", None) for ws in model.expert_weights]
+        if any(t is not None for t in tiers):
+            from vllm.model_executor.layers.fused_moe.xpu_expert_cache import (
+                ExpertCache,
+            )
+
+            assert self._expert_cache is None and not eplb_config.rebalance
+            self._expert_cache = ExpertCache(tiers, self.device)
+            self._cached_state = model_state
+            self._update_layer_should_record()
         self._add_residency_mask(model_state)
         if self.parallel_config.eplb_config.state_path is not None:
             self._read_saved_load(model_state)
@@ -1312,6 +1325,7 @@ class EplbState:
         num_unpadded_tokens: int,
         ubatch_slices: list | None = None,
         num_prefill_tokens: int | None = None,
+        num_leading_decode_tokens: int | None = None,
     ) -> None:
         """Fill the per-[u]batch `num_unpadded_tokens` tensors before a
         forward pass, and weigh the step's load by its token mix.
@@ -1325,6 +1339,9 @@ class EplbState:
                 token range.  When `None`, only `tensors[0]` is filled.
             num_prefill_tokens: Tokens of requests still in prefill; the
                 rest decode. Only read when the load is weighted by phase.
+            num_leading_decode_tokens: Decode tokens before the batch's first
+                prefill token. With the expert cache only these are counted: a
+                prefill chunk calls nearly every expert.
 
         """
         self._step_token_weight = self.step_token_weight(
@@ -1334,6 +1351,11 @@ class EplbState:
         if model_state is None or model_state.num_unpadded_tokens_tensors is None:
             return
         tensors = model_state.num_unpadded_tokens_tensors
+        cache = self._expert_cache
+        if cache is not None and num_leading_decode_tokens is not None:
+            # The recording kernel stops at this count; nothing else reads it.
+            num_unpadded_tokens = num_leading_decode_tokens
+            cache.decode_tokens += num_leading_decode_tokens
         if ubatch_slices is None:
             tensors[0].fill_(num_unpadded_tokens)
         else:
@@ -1344,6 +1366,11 @@ class EplbState:
                 # correct count.
                 val = max(0, min(num_unpadded_tokens, ts.stop) - ts.start)
                 tensors[i].fill_(val)
+
+    @property
+    def counts_decode_only(self) -> bool:
+        """The load counts decode tokens only (the expert cache is on)."""
+        return self._expert_cache is not None
 
     def step_token_weight(
         self, num_tokens: int, num_prefill_tokens: int | None
@@ -1478,13 +1505,19 @@ class EplbState:
                 self._drop_trace()
                 trace = None
             should_record = self._window_records_current_step(log_stats=log_stats)
+            cache = self._expert_cache
+            # The cache takes the pass of every step, the window of some.
+            reset = should_record or cache is not None
             if trace is not None:
-                trace.accumulate(list(self.model_states.values()), should_record)
+                trace.accumulate(list(self.model_states.values()), reset)
+            if cache is not None:
+                cache.step(self._cached_state.expert_load_pass)
             for eplb_model_state in self.model_states.values():
                 if should_record:
                     eplb_model_state.expert_load_window[
                         self.expert_load_window_step
                     ].copy_(eplb_model_state.expert_load_pass)
+                if reset:
                     eplb_model_state.expert_load_pass.zero_()
 
             if should_record:
@@ -1953,6 +1986,8 @@ class EplbState:
         """Return whether the router kernel should count this step's load: the
         window needs it (`_window_records_current_step`), or the trace samples
         the step."""
+        if self._expert_cache is not None:
+            return True
         if self._window_records_current_step(log_stats):
             return True
         return self._trace is not None and self._trace.records_next_step()
@@ -2619,6 +2654,8 @@ class EplbState:
 
     def stop_async_loop(self, timeout: float = 5) -> None:
         """Cancel and stop the async worker before releasing model resources."""
+        if self._expert_cache is not None:
+            self._expert_cache.close()
         worker = self.async_worker
         self.async_worker_stop.set()
         if self.policy_process is not None:

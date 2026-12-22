@@ -486,24 +486,25 @@ def test_eplb_moves_rows_across_the_tiers_the_kernels_read(monkeypatch):
     assert int(slow.w2[2].reshape(-1)[0]) == 1
 
 
-def _mxfp4_layer(monkeypatch, data, fast, topk, limit, dev="cpu"):
+def _mxfp4_layer(monkeypatch, data, fast, topk, limit, dev="cpu", cache=None):
     """A clamped MXFP4 layer with its first ``fast`` experts on ``dev`` and the
     others in pinned rows, as the loader and the method's post-load step leave
     it. ``data``: the four tensors of all experts, by parameter name."""
     local, inter, half = data["w13_weight"].shape
     tiers = xt.ExpertTiers(
-        NAME, {g: g for g in range(local)}, local, local, fast, expert_format=xt.MXFP4
-    )
+        NAME, {g: g for g in range(local)}, local, local, fast,
+        expert_format=xt.MXFP4, cache=cache,
+    )  # fmt: skip
     layer, method = torch.nn.Module(), _MXFP4()
     with torch.device(dev):
         method.create_weights(
-            layer, fast, 2 * half, inter, torch.bfloat16, weight_loader=None
+            layer, tiers.card_rows, 2 * half, inter, torch.bfloat16, weight_loader=None
         )
     tiers.attach_twins(layer)
     assert set(tiers.twins) == set(data)
     for name, rows in data.items():
         param = getattr(layer, name)
-        param.data.copy_(rows[:fast])
+        param.data[:fast].copy_(rows[:fast])
         twin, row = tiers.route(param, fast)
         assert row == 0
         twin.data.copy_(rows[fast:])

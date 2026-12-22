@@ -606,6 +606,11 @@ class EngineArgs:
     cpu_offload_stage_min_tokens: int = UVAOffloadConfig.cpu_offload_stage_min_tokens
     cpu_offload_stage_prefetch: bool = UVAOffloadConfig.cpu_offload_stage_prefetch
     cpu_offload_pinned_gb: float | None = UVAOffloadConfig.cpu_offload_pinned_gb
+    cpu_offload_expert_cache: bool = UVAOffloadConfig.cpu_offload_expert_cache
+    cpu_offload_cache_swaps: int = UVAOffloadConfig.cpu_offload_cache_swaps
+    cpu_offload_cache_half_life: float = UVAOffloadConfig.cpu_offload_cache_half_life
+    cpu_offload_cache_spare_rows: int = UVAOffloadConfig.cpu_offload_cache_spare_rows
+    cpu_offload_cache_checksum: bool = UVAOffloadConfig.cpu_offload_cache_checksum
     offload_group_size: int = PrefetchOffloadConfig.offload_group_size
     offload_num_in_group: int = PrefetchOffloadConfig.offload_num_in_group
     offload_prefetch_step: int = PrefetchOffloadConfig.offload_prefetch_step
@@ -1596,6 +1601,15 @@ class EngineArgs:
         offload_group.add_argument(
             "--cpu-offload-pinned-gb", **uva_kwargs["cpu_offload_pinned_gb"]
         )
+        for name in (
+            "cpu_offload_expert_cache",
+            "cpu_offload_cache_swaps",
+            "cpu_offload_cache_half_life",
+            "cpu_offload_cache_spare_rows",
+            "cpu_offload_cache_checksum",
+        ):
+            flag = "--" + name.replace("_", "-")
+            offload_group.add_argument(flag, **uva_kwargs[name])
         offload_group.add_argument(
             "--offload-group-size",
             **prefetch_kwargs["offload_group_size"],
@@ -3111,6 +3125,11 @@ class EngineArgs:
                 cpu_offload_stage_min_tokens=self.cpu_offload_stage_min_tokens,
                 cpu_offload_stage_prefetch=self.cpu_offload_stage_prefetch,
                 cpu_offload_pinned_gb=self.cpu_offload_pinned_gb,
+                cpu_offload_expert_cache=self.cpu_offload_expert_cache,
+                cpu_offload_cache_swaps=self.cpu_offload_cache_swaps,
+                cpu_offload_cache_half_life=self.cpu_offload_cache_half_life,
+                cpu_offload_cache_spare_rows=self.cpu_offload_cache_spare_rows,
+                cpu_offload_cache_checksum=self.cpu_offload_cache_checksum,
             ),
             prefetch=PrefetchOffloadConfig(
                 offload_group_size=self.offload_group_size,

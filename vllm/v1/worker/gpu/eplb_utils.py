@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from functools import wraps
 from typing import Any
 
+import numpy as np
 import torch
 import torch.nn as nn
 
@@ -224,8 +225,20 @@ class EPLBController:
             num_prefill_tokens = int(
                 input_batch.num_scheduled_tokens[:n][prefilling].sum()
             )
+        num_leading_decode = None
+        if self.state.counts_decode_only and input_batch is not None:
+            # Decodes lead the batch; a request in prefill ends the count.
+            n = input_batch.num_reqs
+            decoding = np.logical_and.accumulate(~input_batch.is_prefilling_np[:n])
+            num_leading_decode = int(
+                input_batch.num_scheduled_tokens[:n][decoding].sum()
+            )
         self.state.prepare_forward(
-            model_config, num_unpadded_tokens, ubatch_slices, num_prefill_tokens
+            model_config,
+            num_unpadded_tokens,
+            ubatch_slices,
+            num_prefill_tokens,
+            num_leading_decode,
         )
 
     def setup_from_mapping(

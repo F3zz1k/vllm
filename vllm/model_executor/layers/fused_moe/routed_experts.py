@@ -255,7 +255,7 @@ class RoutedExperts(PluggableLayer):
             moe_quant_params,
         )
         if self.expert_tiers is not None:
-            moe_quant_params["num_experts"] = self.expert_tiers.num_fast
+            moe_quant_params["num_experts"] = self.expert_tiers.card_rows
 
         self.quant_method.create_weights(layer=self, **moe_quant_params)
         if self.expert_tiers is not None:

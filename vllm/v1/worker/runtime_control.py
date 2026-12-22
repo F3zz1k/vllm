@@ -199,6 +199,7 @@ def _tiers_state(
         "moves_committed": sum(
             getattr(t, "moves_committed", len(t.move_log)) for t in tiers
         ),
+        "cache": eplb._expert_cache.state() if eplb and eplb._expert_cache else None,
         "classes": _tier_classes(eplb),
         "pinned_gib": round(pinned_arena_gib(), 3),
         "settings": {name: s.get() for name, s in _TIER_SETTINGS.items()},
@@ -948,6 +949,8 @@ def _check_trace_set(worker: Any, args: dict) -> str | None:
         return (
             f"sample must be null or 1..interval ({want['interval']}), got {sample!r}"
         )
+    if sample is not None and _eplb(worker).counts_decode_only:
+        return "the expert cache counts every step: the trace cannot sample"
     return None
 
 

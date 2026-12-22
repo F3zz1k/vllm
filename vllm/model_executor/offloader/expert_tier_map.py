@@ -180,6 +180,10 @@ class TorchStreamOps:
         self.mod.current_stream().wait_event(event)
 
     def compute_write(self, dst: Any, values: np.ndarray) -> None:
+        self.compute_writes([dst], values[None])
+
+    def compute_writes(self, dsts: Sequence[Any], values: np.ndarray) -> None:
+        """Row ``i`` of ``values`` into ``dsts[i]``, from one pinned tensor."""
         from vllm.utils.platform_utils import is_pin_memory_available
 
         torch = self._torch
@@ -187,7 +191,8 @@ class TorchStreamOps:
             values.shape, dtype=torch.int32, pin_memory=is_pin_memory_available()
         )
         host.copy_(torch.from_numpy(np.ascontiguousarray(values, dtype=np.int32)))
-        dst.copy_(host, non_blocking=True)
+        for dst, row in zip(dsts, host):
+            dst.copy_(row, non_blocking=True)
         self._held = [(e, h) for e, h in self._held if not e.query()]
         self._held.append((self.record_compute(), host))
 

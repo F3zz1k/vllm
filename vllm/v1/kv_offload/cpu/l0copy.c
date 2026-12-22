@@ -7,7 +7,8 @@
 //
 // The context is the engine's (device memory is only usable in its own context): a tracer, active when the library
 // is preloaded with ZE_ENABLE_TRACING_LAYER=1, records the context of device allocations. l0copy_open(ptr) takes
-// the device that holds ptr (a KV tensor) and creates the list on its copy-only queue group.
+// the device that holds ptr (a KV tensor) and creates a list on its copy-only queue group; each opener (the KV lanes,
+// the expert cache) gets a list and events of its own.
 //
 // Build: gcc -O2 -shared -fPIC -o libl0copy.so l0copy.c -lze_loader (the image: /opt/b70/libl0copy.so)
 #include <level_zero/ze_api.h>
@@ -17,11 +18,12 @@
 #include <stdlib.h>
 
 static ze_context_handle_t ctx;  // context of the last device allocation
-static ze_device_handle_t dev;
-static ze_command_list_handle_t list;
-static ze_event_pool_handle_t pool;
-static ze_event_handle_t *events;
-static int num_events;
+
+struct l0list {
+    ze_command_list_handle_t list;
+    ze_event_handle_t *events;
+    int num_events;
+};
 
 static void alloc_epilogue(ze_mem_alloc_device_params_t *p, ze_result_t r, void *ud, void **inst)
 {
@@ -41,9 +43,13 @@ __attribute__((constructor)) static void init(void)
     zelTracerSetEnabled(t, 1);
 }
 
-// The list on the copy engine of the device holding ptr, and n events. Returns 0 or an error code.
-int l0copy_open(void *ptr, int n)
+// A list on the copy engine of the device holding ptr, and n events, into *out. Returns 0 or an error code.
+int l0copy_open(void *ptr, int n, struct l0list **out)
 {
+    ze_device_handle_t dev;
+    ze_command_list_handle_t list;
+    ze_event_pool_handle_t pool;
+    ze_event_handle_t *events;
     if (!ctx) return 0x100;
     ze_memory_allocation_properties_t ap = {ZE_STRUCTURE_TYPE_MEMORY_ALLOCATION_PROPERTIES, NULL};
     ze_result_t r = zeMemGetAllocProperties(ctx, ptr, &ap, &dev);
@@ -71,7 +77,8 @@ int l0copy_open(void *ptr, int n)
                               ZE_EVENT_SCOPE_FLAG_HOST};
         if ((r = zeEventCreate(pool, &ed, &events[i]))) return 0x900 | r;
     }
-    num_events = n;
+    if (!(*out = malloc(sizeof(**out)))) return 0x800;
+    **out = (struct l0list){list, events, n};
     return 0;
 }
 
@@ -84,21 +91,21 @@ void *l0copy_host_alloc(uint64_t size)
 }
 
 // Appends n copies that signal event ev once all are done (callers serialise calls).
-int l0copy_copy_async(void **dst, void **src, uint64_t *size, int n, int ev)
+int l0copy_copy_async(struct l0list *l, void **dst, void **src, uint64_t *size, int n, int ev)
 {
-    if (ev < 0 || ev >= num_events) return 0xa00;
-    ze_result_t r = zeEventHostReset(events[ev]);
+    if (ev < 0 || ev >= l->num_events) return 0xa00;
+    ze_result_t r = zeEventHostReset(l->events[ev]);
     if (r) return 0xb00 | r;
     for (int i = 0; i < n; i++)
-        if ((r = zeCommandListAppendMemoryCopy(list, dst[i], src[i], size[i], i == n - 1 ? events[ev] : NULL, 0,
-                                               NULL)))
+        if ((r = zeCommandListAppendMemoryCopy(l->list, dst[i], src[i], size[i],
+                                               i == n - 1 ? l->events[ev] : NULL, 0, NULL)))
             return 0xc00 | r;
     return 0;
 }
 
-int l0copy_wait(int ev)
+int l0copy_wait(struct l0list *l, int ev)
 {
-    if (ev < 0 || ev >= num_events) return 0xa00;
-    ze_result_t r = zeEventHostSynchronize(events[ev], UINT64_MAX);
+    if (ev < 0 || ev >= l->num_events) return 0xa00;
+    ze_result_t r = zeEventHostSynchronize(l->events[ev], UINT64_MAX);
     return r ? 0xd00 | r : 0;
 }
