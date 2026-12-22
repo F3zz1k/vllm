@@ -18,6 +18,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.experts import xpu_moe
 
 _INTERPRETED_CHECK = r"""
@@ -151,7 +152,10 @@ def test_combine_kernels_interpreted():
 _TIERED_CHECK = r"""
 import torch
 from types import SimpleNamespace
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.experts import xpu_moe
+
+LIMIT = 1.0  # of the tanh clamp
 
 bf = torch.bfloat16
 T, K, H, E = 6, 4, 64, 16
@@ -168,7 +172,8 @@ class Impl:
     def __init__(self, emap):
         self.emap = emap
 
-    def apply(self, output, hidden_states, topk_weights, topk_ids, output_hook=None):
+    def apply(self, output, hidden_states, topk_weights, topk_ids, output_hook=None,
+              activation_hook=None):
         local = self.emap[topk_ids.long()]
         pairs = (local >= 0).nonzero().tolist()
         pairs.sort(key=lambda p: (int(local[p[0], p[1]]), p[0]))
@@ -178,6 +183,8 @@ class Impl:
             y = hidden_states[t].float() * expert_w[topk_ids[t, k]].float()
             rows[r] = y.to(bf)
             rmap[t, k] = r
+        if activation_hook is not None:
+            activation_hook(rows, rmap)
         if output_hook is not None:
             output_hook(rows, None, rmap)
         acc = torch.zeros(T, H)
@@ -188,7 +195,7 @@ class Impl:
         output.copy_(acc.to(bf))
 
 
-def run(mode, fast_set):
+def run(mode, fast_set, activation=MoEActivation.SILU):
     fast_map = torch.full((E,), -1, dtype=torch.int32)
     slow_map = torch.full((E,), -1, dtype=torch.int32)
     nf = ns = 0
@@ -203,7 +210,12 @@ def run(mode, fast_set):
     experts.impl_apply_kwargs = {}
     experts.combine_mode = mode
     experts.placement_trace = None
-    experts.moe_config = SimpleNamespace(ep_size=1, ep_rank=0)
+    experts.moe_config = SimpleNamespace(
+        ep_size=1,
+        ep_rank=0,
+        activation=activation,
+        activation_clamped_relu2_limit=LIMIT,
+    )
     experts._tier_impls = lambda w1, w2, topk: (Impl(fast_map), Impl(slow_map))
     out = torch.empty(T, H, dtype=bf)
     experts._apply_tiered(out, x, None, None, topk_w, topk_ids)
@@ -218,6 +230,15 @@ for mode in ("rank", "exact"):
     assert all(torch.equal(o, outs[0]) for o in outs), mode
 splits = [run("split", p) for p in placements]
 assert any(not torch.equal(s, splits[0]) for s in splits), "split did not move"
+# CLAMPED_RELU2_NO_MUL: every call of both tiers gets the clamp
+clamped = MoEActivation.CLAMPED_RELU2_NO_MUL
+for mode in ("rank", "exact"):
+    outs = [run(mode, p, clamped) for p in placements]
+    assert all(torch.equal(o, outs[0]) for o in outs), mode
+    assert not torch.equal(outs[0], run(mode, placements[0])), "no clamp"
+for p in placements:
+    a, b = run("split", p, clamped).float(), outs[0].float()
+    assert (a - b).norm() < 1e-2 * b.norm(), "split misses a clamp"
 print("TIERED-OK")
 """
 
@@ -255,7 +276,9 @@ def _experts(mode, **kwargs):
     experts = object.__new__(xpu_moe.XPUExperts)
     experts.combine_mode = mode
     experts.impl_apply_kwargs = kwargs
-    experts.moe_config = SimpleNamespace(dp_size=1, ep_size=2, ep_rank=0)
+    experts.moe_config = SimpleNamespace(
+        dp_size=1, ep_size=2, ep_rank=0, activation=MoEActivation.SILU
+    )
     return experts
 
 
@@ -296,7 +319,9 @@ def test_untiered_ep_call_unchanged_unless_exact(monkeypatch, mode):
     experts.tiers = None
     experts.fused_moe_impl = Impl()
     experts.ep_contract = xpu_moe.EPIdsContract.PADDING_MASK
-    experts.moe_config = SimpleNamespace(ep_size=2, ep_rank=0)
+    experts.moe_config = SimpleNamespace(
+        ep_size=2, ep_rank=0, activation=MoEActivation.SILU
+    )
     ids = torch.tensor([[0, 5]], dtype=torch.int32)
     experts.apply(
         torch.zeros(1, 8),
@@ -339,7 +364,9 @@ def test_untiered_ep_exact_hooks_and_combines(monkeypatch):
     experts.tiers = None
     experts.fused_moe_impl = Impl()
     experts.ep_contract = xpu_moe.EPIdsContract.PADDING_MASK
-    experts.moe_config = SimpleNamespace(ep_size=2, ep_rank=1)
+    experts.moe_config = SimpleNamespace(
+        ep_size=2, ep_rank=1, activation=MoEActivation.SILU
+    )
     experts.apply(
         torch.zeros(1, 8),
         torch.zeros(1, 8),

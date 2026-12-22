@@ -256,7 +256,7 @@ def test_the_layer_runs_the_staged_call_between_the_card_and_the_cpu():
 
     experts = xpu_moe.XPUExperts.__new__(xpu_moe.XPUExperts)
     experts.tiers = SimpleNamespace(num_global=8, cpu=Cpu())
-    experts.moe_config = SimpleNamespace(ep_size=1, ep_rank=0)
+    experts.moe_config = SimpleNamespace(ep_size=1, ep_rank=0, activation=None)
     experts.impl_apply_kwargs = {}
     experts.placement_trace = None
     experts._tier_impls = lambda w1, w2, k: (Impl("fast", 1.0), Impl("slow", 10.0))

@@ -13,6 +13,8 @@ from vllm.distributed.eplb.expert_weights import TieredExpertWeight
 from vllm.model_executor.layers.fused_moe import xpu_expert_tiers as xt
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.experts import xpu_moe
+from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
+from vllm.model_executor.layers.quantization import mxfp4
 from vllm.model_executor.layers.quantization.auto_gptq import AutoGPTQMoEMethod
 
 E, EP = 16, 2
@@ -48,6 +50,14 @@ class _GPTQ8(_GPTQ):
         super().__init__(bits=8)
 
 
+class _MXFP4(mxfp4.Mxfp4MoEMethod):
+    """The real method's create_weights without its backend selection."""
+
+    def __init__(self, backend=Mxfp4MoeBackend.XPU, activation_key=None, bias=False):
+        self.mxfp4_backend, self.activation_key = backend, activation_key
+        self.moe = SimpleNamespace(w13_num_shards=1, has_bias=bias)
+
+
 class OtherMoEMethod:
     pass
 
@@ -75,28 +85,35 @@ def xpu(monkeypatch):
     return monkeypatch
 
 
-def _tier(monkeypatch, config, rank=0, name=NAME, fast=3, method=_GPTQ, eplb=True):
-    monkeypatch.setattr(
-        "vllm.config.get_current_vllm_config_or_none",
-        lambda: SimpleNamespace(
-            offload_config=config,
-            parallel_config=SimpleNamespace(enable_eplb=eplb),
+def _vllm_config(config=None, eplb=True, layers=48, pp=1, store=None, **text):
+    return SimpleNamespace(
+        offload_config=config,
+        parallel_config=SimpleNamespace(enable_eplb=eplb, pipeline_parallel_size=pp),
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(num_hidden_layers=layers, **text)
         ),
+        expert_store_config=store,
     )
+
+
+def _tier(
+    monkeypatch, config, rank=0, name=NAME, fast=3, method=_GPTQ, pinned=None, **kw
+):
+    vllm_config = _vllm_config(config, **kw)
     monkeypatch.setattr(
-        "vllm.config.get_current_vllm_config",
-        lambda: SimpleNamespace(
-            model_config=SimpleNamespace(
-                hf_text_config=SimpleNamespace(num_hidden_layers=48)
-            )
-        ),
+        "vllm.config.get_current_vllm_config_or_none", lambda: vllm_config
     )
+    monkeypatch.setattr("vllm.config.get_current_vllm_config", lambda: vllm_config)
     # A budget that buys E // EP - fast slow slots per layer.
     quant_method = method()
-    if isinstance(quant_method, _GPTQ):
+    if isinstance(quant_method, (_GPTQ, _MXFP4)):
         bytes_each = xt.expert_bytes(quant_method, **_params())
         slow = E // EP - fast
         config.uva.cpu_offload_gb = (48 * slow * bytes_each + bytes_each // 2) / 2**30
+        if pinned is not None:
+            config.uva.cpu_offload_pinned_gb = (
+                48 * pinned * bytes_each + bytes_each // 2
+            ) / 2**30
     return xt.maybe_tier(
         name, SimpleNamespace(num_experts=E), _Linear(rank), quant_method, _params()
     )
@@ -143,18 +160,19 @@ def test_needs_eplb(xpu):
         _tier(xpu, _config(), eplb=False)
 
 
-def test_expert_bytes_match_create_weights():
+@pytest.mark.parametrize("method, fmt", [(_GPTQ, xt.GPTQ_INT4), (_MXFP4, xt.MXFP4)])
+def test_expert_bytes_match_create_weights(method, fmt):
     layer = torch.nn.Module()
     with torch.device("meta"):
-        AutoGPTQMoEMethod.create_weights(
-            _GPTQ(), layer=layer, num_experts=1, **_params()
+        method().create_weights(
+            layer=layer, num_experts=1, weight_loader=None, **_params()
         )
     built = sum(
         p.numel() * p.element_size()
         for name, p in layer.named_parameters()
-        if name in ("w13_qweight", "w13_scales", "w2_qweight", "w2_scales")
+        if name in (*fmt.weights, *fmt.scales)
     )
-    assert xt.expert_bytes(_GPTQ(), **_params()) == built
+    assert xt.expert_bytes(method(), **_params()) == built
 
 
 def test_budget_keeps_one_fast_slot():
@@ -182,16 +200,75 @@ def test_no_tiers_outside_decoder_layers_or_for_other_methods(xpu):
     assert _tier(xpu, config, method=_GPTQ8) is None
 
 
-def test_loader_routes_slow_slots_to_twins(xpu):
-    tiers = _tier(xpu, _config())
+@pytest.mark.parametrize("draft", [{}, {"layers": 1, "eplb": False}])
+def test_no_tiers_for_a_draft_numbered_after_the_target(xpu, draft):
+    """A draft's MoE layer (Mistral 5 MTP: ``model.layers.<offset>``, built with
+    the draft's config and EPLB off) stays in VRAM, whichever config is current."""
+    config = _config()
+    assert _tier(xpu, config, name="model.layers.47.mlp.experts") is not None
+    assert _tier(xpu, config, name="model.layers.48.mlp.experts", **draft) is None
+
+
+def test_mxfp4_enters_the_tiers_pinned_only(xpu):
+    tiers = _tier(xpu, _config(), method=_MXFP4)
+    assert tiers.expert_format is xt.MXFP4
+    assert (tiers.num_fast, tiers.num_slow, tiers.num_host) == (3, 5, 0)
+    # a pinned budget for every slot off the card leaves none to the CPU
+    assert _tier(xpu, _config(), method=_MXFP4, pinned=5).num_host == 0
+    with pytest.raises(ValueError, match="CPU does not compute MXFP4"):
+        _tier(xpu, _config(), method=_MXFP4, pinned=4)
+    with pytest.raises(ValueError, match="does not hold MXFP4"):
+        _tier(
+            xpu, _config(), method=_MXFP4, store=SimpleNamespace(enabled=True)
+        )
+
+
+@pytest.mark.parametrize(
+    "kw, why",
+    [
+        ({"backend": Mxfp4MoeBackend.EMULATION}, "backend"),
+        ({"activation_key": "mxfp4"}, "quantized activations"),
+        ({"bias": True}, "bias"),
+    ],
+)
+def test_other_mxfp4_experts_stay_in_vram(xpu, kw, why):
+    fmt, reason = xt.tier_expert_format(_MXFP4(**kw))
+    assert fmt is None and why in reason
+    assert _tier(xpu, _config(), method=lambda: _MXFP4(**kw)) is None
+
+
+def test_the_budget_is_divided_by_the_moe_layers_of_the_rank(xpu):
+    import vllm.distributed.parallel_state as ps
+
+    def is_moe(i):
+        return i % 4 != 0
+
+    assert xt._tiered_layers(_vllm_config()) == 48
+    assert xt._tiered_layers(_vllm_config(is_moe_layer=is_moe)) == 36
+    per_stage = []
+    for stage in range(3):
+        group = SimpleNamespace(rank_in_group=stage, world_size=3)
+        xpu.setattr(ps, "get_pp_group", lambda group=group: group)
+        assert xt._tiered_layers(_vllm_config(pp=3)) == 16
+        per_stage.append(
+            xt._tiered_layers(_vllm_config(pp=3, layers=50, is_moe_layer=is_moe))
+        )
+    assert sum(per_stage) == sum(map(is_moe, range(50)))
+
+
+@pytest.mark.parametrize(
+    "method, name", [(_GPTQ, "w13_qweight"), (_MXFP4, "w13_weight")]
+)
+def test_loader_routes_slow_slots_to_twins(xpu, method, name):
+    tiers = _tier(xpu, _config(), method=method)
     layer = torch.nn.Module()
     w = torch.nn.Parameter(
         torch.zeros(tiers.num_fast, 4, 6, dtype=torch.int32), requires_grad=False
     )
     setattr(w, "is_transposed", True)  # noqa: B010 (a weight attr, not a field)
-    layer.register_parameter("w13_qweight", w)
+    layer.register_parameter(name, w)
     tiers.attach_twins(layer)
-    twin = tiers.twins["w13_qweight"]
+    twin = tiers.twins[name]
     assert twin.shape == (tiers.num_slow, 4, 6) and twin.device.type == "cpu"
     assert twin.is_transposed is True
     assert tiers.route(w, 2) == (w, 2)
@@ -325,6 +402,22 @@ class _K018XpuFusedMoe:
         self.prepacked += 1
 
 
+class _BindOnlyFusedMoe(_K018XpuFusedMoe):
+    """0.1.18 on MXFP4 weights: ``prepack_weights`` leaves them as loaded."""
+
+    def __init__(self, w13, *args, **kw):
+        super().__init__(w13, *args, **kw)
+        self.built_from = w13.dtype  # the recipe is read from it
+
+    def prepack_weights(self) -> None:
+        self.prepacked += 1
+
+
+class _PageableArena:
+    def empty(self, shape, dtype):
+        return torch.empty(shape, dtype=dtype)
+
+
 def test_a_018_wheel_packs_the_fast_tier_once_and_never_the_slow(monkeypatch):
     """`impls` is the tier path's only pack site: the fast impl is packed at
     construction (before `_adopt_fast_rows`), the slow rows are not, and a
@@ -391,6 +484,106 @@ def test_eplb_moves_rows_across_the_tiers_the_kernels_read(monkeypatch):
     fast, slow = tiers._impls
     assert int(fast.w2[0].reshape(-1)[0]) == 5
     assert int(slow.w2[2].reshape(-1)[0]) == 1
+
+
+def _mxfp4_layer(monkeypatch, data, fast, topk, limit, dev="cpu"):
+    """A clamped MXFP4 layer with its first ``fast`` experts on ``dev`` and the
+    others in pinned rows, as the loader and the method's post-load step leave
+    it. ``data``: the four tensors of all experts, by parameter name."""
+    local, inter, half = data["w13_weight"].shape
+    tiers = xt.ExpertTiers(
+        NAME, {g: g for g in range(local)}, local, local, fast, expert_format=xt.MXFP4
+    )
+    layer, method = torch.nn.Module(), _MXFP4()
+    with torch.device(dev):
+        method.create_weights(
+            layer, fast, 2 * half, inter, torch.bfloat16, weight_loader=None
+        )
+    tiers.attach_twins(layer)
+    assert set(tiers.twins) == set(data)
+    for name, rows in data.items():
+        param = getattr(layer, name)
+        param.data.copy_(rows[:fast])
+        twin, row = tiers.route(param, fast)
+        assert row == 0
+        twin.data.copy_(rows[fast:])
+    layer.expert_tiers, layer.expert_map = tiers, None
+    layer._expert_routing_tables = lambda: None
+
+    experts = object.__new__(xpu_moe.XPUExpertsMxFp4)
+    experts.moe_config = SimpleNamespace(
+        experts_per_token=topk,
+        activation=MoEActivation.CLAMPED_RELU2_NO_MUL,
+        activation_clamped_relu2_limit=limit,
+        num_local_experts=local,
+        ep_rank=0,
+        ep_size=1,
+    )
+    experts.quant_config = SimpleNamespace(
+        w1_scale=layer.w13_weight_scale, w2_scale=layer.w2_weight_scale
+    )
+    experts.gemm1_clamp_limit = None
+    experts.fused_moe_impl = None
+    experts.combine_mode = "rank"
+    experts.keep_constants = lambda layer: None
+    method.experts_cls = xpu_moe.XPUExpertsMxFp4
+    method.get_fused_moe_quant_config = lambda layer: experts.quant_config
+    monkeypatch.setattr(
+        mxfp4,
+        "make_mxfp4_moe_kernel",
+        lambda **kw: SimpleNamespace(fused_experts=experts),
+    )
+    method._build_moe_kernel(layer)  # finalizes the tiers
+    assert experts.tiers is tiers and experts.fused_moe_impl is None
+    experts.finalize_weight_storage(layer)
+    return layer, experts, tiers
+
+
+def _mxfp4_bytes(experts, hidden, inter, seed=5):
+    """Random E2M1 values and E8M0 exponents near 120."""
+    gen = torch.Generator().manual_seed(seed)
+
+    def draw(lo, hi, *shape):
+        return torch.randint(lo, hi, shape, dtype=torch.uint8, generator=gen)
+
+    return {
+        "w13_weight": draw(0, 256, experts, inter, hidden // 2),
+        "w13_weight_scale": draw(118, 123, experts, inter, hidden // 32),
+        "w2_weight": draw(0, 256, experts, hidden, inter // 2),
+        "w2_weight_scale": draw(118, 123, experts, hidden, inter // 32),
+    }
+
+
+def test_mxfp4_rows_are_the_loaded_bytes_in_both_tiers(monkeypatch):
+    """The method's post-load step finalizes the tiers; both impls get the
+    loaded bytes under the dtype the GEMM tells MXFP4 by, and EPLB gets them
+    as plain bytes."""
+    monkeypatch.setattr(xt, "_xpu_fused_moe", lambda: _BindOnlyFusedMoe)
+    monkeypatch.setattr(xt, "_ARENA", _PageableArena())
+    monkeypatch.setattr(
+        "vllm.utils.torch_utils.get_accelerator_view_from_cpu_tensor", lambda t: t
+    )
+    data = _mxfp4_bytes(5, 64, 32)
+    layer, experts, tiers = _mxfp4_layer(monkeypatch, data, 2, 2, 8.0)
+    fast, slow = tiers._impls
+    for impl, rows in ((fast, slice(0, 2)), (slow, slice(2, 5))):
+        assert impl.built_from == impl.w13.dtype == torch.float4_e2m1fn_x2
+        assert impl.w2.dtype == torch.float4_e2m1fn_x2
+        for field in xpu_moe._STAGED_FIELDS:  # what a large step stages
+            flag = getattr(getattr(impl, field), "_vllm_is_uva_offloaded", False)
+            assert flag == (impl is slow)
+        for got, name in (
+            (impl.w13, "w13_weight"),
+            (impl.gemm1_wei_scales, "w13_weight_scale"),
+            (impl.w2, "w2_weight"),
+            (impl.gemm2_wei_scales, "w2_weight_scale"),
+        ):
+            assert torch.equal(got.view(torch.uint8), data[name][rows])
+    weights = experts.eplb_expert_weights(layer)
+    assert [w.dtype for w in weights] == [torch.uint8] * 4
+    assert [w.tier_sizes for w in weights] == [(2, 3)] * 4
+    assert weights[1].parts[0].data_ptr() == layer.w2_weight.data_ptr()
+    assert weights[1].parts[1].data_ptr() == tiers.slow["w2"].data_ptr()
 
 
 def test_apply_sums_the_fast_and_the_slow_tier(monkeypatch):
@@ -519,3 +712,108 @@ def test_eplb_writes_into_the_slow_tier_drop_staged_copies(monkeypatch):
     assert calls == []
     w2.rows_written([1, 3])
     assert calls == [1]
+
+
+@pytest.mark.skipif(not _xpu_ready(), reason="needs an XPU and its MoE kernels")
+@pytest.mark.parametrize(
+    "e, hidden, inter, splits",
+    [(64, 1536, 7168, (24, 40)), (512, 128, 256, (200,))],
+)
+@torch.inference_mode()
+def test_clamped_mxfp4_layer_does_not_depend_on_the_placement(
+    monkeypatch, e, hidden, inter, splits
+):
+    """VLLM_XPU_MOE_COMBINE=rank on the card: the same bits for every expert in
+    VRAM, split, or in pinned memory, read in place or staged, after rows
+    crossed the tiers, and replayed from a captured graph. ``split`` is close.
+    Slow rows viewed as int8 (decoded as int4) must not pass."""
+    from vllm.model_executor.offloader import get_offloader, set_offloader
+    from vllm.model_executor.offloader.uva import UVAOffloader
+
+    dev, topk, limit, batches = "xpu:0", 10, 2.0, (1, 24, 512, 8192)
+    monkeypatch.setattr(xt, "_ARENA", xt._PinnedArena())
+    # One more expert than is routed, last or first: it takes the row a tier
+    # must have, so all the routed ones can sit in the other tier.
+    data = _mxfp4_bytes(e + 2, hidden, inter)
+    gen = torch.Generator().manual_seed(7)
+    inputs = {}
+    for t in batches:
+        inputs[t] = (
+            (torch.randn(t, hidden, generator=gen) * 0.5).to(torch.bfloat16).to(dev),
+            torch.softmax(torch.randn(t, topk, generator=gen), dim=-1).to(dev),
+            1 + torch.rand(t, e, generator=gen).topk(topk).indices.to(dev, torch.int32),
+        )
+        # token 0 of every batch routes to both ends of the expert range
+        inputs[t][2][0] = 1 + torch.arange(topk, device=dev) * (e // topk)
+
+    def run(built, t, mode="rank", ids=None):
+        layer, experts, _ = built
+        x, w, routed = inputs[t]
+        experts.combine_mode = mode
+        out = torch.empty_like(x)
+        experts.apply(
+            out, x, layer.w13_weight, layer.w2_weight, w,
+            routed if ids is None else ids,
+            MoEActivation.CLAMPED_RELU2_NO_MUL, e + 2,
+            None, None, None, torch.empty(0), torch.empty(0), None, False,
+        )  # fmt: skip
+        return out
+
+    built = {
+        fast: _mxfp4_layer(monkeypatch, data, fast, topk, limit, dev)
+        for fast in (e + 1, *(s + 1 for s in splits), 1)
+    }
+    ref = {t: run(built[e + 1], t) for t in batches}
+    assert all(r.isfinite().all() and r.any() for r in ref.values())
+    previous = get_offloader()
+    try:
+        for stage in (0, 1):  # in place; every step from a device copy
+            for fast, layer in built.items():
+                offloader = UVAOffloader(0, stage_min_tokens=stage)
+                set_offloader(offloader)
+                for t in batches:
+                    assert torch.equal(run(layer, t), ref[t]), (stage, fast, t)
+                    near = run(layer, t, "split").float() - ref[t].float()
+                    assert near.norm() < 1e-2 * ref[t].float().norm(), (stage, fast, t)
+                assert len(offloader.expert_stager._buffers) == 4 * stage
+        set_offloader(None)
+
+        split = built[splits[0] + 1]
+        graph, (x, _, _) = torch.xpu.XPUGraph(), inputs[24]
+        with torch.xpu.graph(graph):
+            out = run(split, 24)
+        for sign in (-1, 1):
+            x.mul_(-1)
+            graph.replay()
+            assert torch.equal(out, run(built[e + 1], 24)), sign
+        assert torch.equal(out, ref[24])
+
+        # EPLB swaps a fast and a slow row, both routed, and the ids follow
+        a, b = 1, 1 + (topk - 1) * (e // topk)
+        assert a <= splits[0] < b
+        for weight in split[1].eplb_expert_weights(split[0]):
+            row = weight[a].clone()
+            weight[a].copy_(weight[b])
+            weight[b].copy_(row)
+        for t in batches:
+            ids = inputs[t][2]
+            moved = torch.where(ids == a, b, torch.where(ids == b, a, ids))
+            assert torch.equal(run(split, t, ids=moved.int()), ref[t]), t
+        graph.replay()  # reads the rows where they are now
+        assert not torch.equal(out, ref[24])
+
+        # The control. int4 scales are 2 bytes each, so this reads twice the
+        # bytes of a scale tensor: that must stay inside its pinned chunk.
+        slow = built[1][2]._impls[1]
+        slow.w13, slow.w2 = slow.w13.view(torch.int8), slow.w2.view(torch.int8)
+        for scales in (slow.gemm1_wei_scales, slow.gemm2_wei_scales):
+            start, end = scales.data_ptr(), scales.data_ptr() + 2 * scales.numel()
+            assert any(
+                c.data_ptr() <= start and end <= c.data_ptr() + c.numel()
+                for c in xt._ARENA.chunks
+            )
+        for t in batches:
+            assert not torch.equal(run(built[1], t), ref[t]), t
+        torch.xpu.synchronize()
+    finally:
+        set_offloader(previous)

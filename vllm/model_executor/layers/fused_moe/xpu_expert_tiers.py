@@ -98,18 +98,20 @@ class HostSelection:
 
 
 # Decoder layers only: other MoE layers (e.g. MTP) keep their experts in VRAM, so
-# the budget below is exact.
+# the budget below is exact. A draft that numbers its layers after the target's
+# (``model.layers.<offset>``) matches too: see _is_decoder_layer.
 _LAYER_RE = re.compile(r"(?:^|\.)(?:model|language_model)\.layers\.(\d+)\.")
 
 
 @dataclass(frozen=True)
 class ExpertFormat:
-    """How a quantization method holds int4 group-quantized routed experts
+    """How a quantization method holds 4-bit group-quantized routed experts
     between loading and the tiers' repack: its parameter names and the axis
     order of what the loader writes. After the method's post-load step both
-    formats are the same bytes (``[E, out, in/2]`` uint4 pairs with the
+    int4 formats are the same bytes (``[E, out, in/2]`` uint4 pairs with the
     zero point 8, low nibble first; ``[E, out, groups]`` scales), which the
-    kernels and the tiers take; only the way there differs."""
+    kernels and the tiers take; only the way there differs. MXFP4 is loaded in
+    the kernels' layout and pinned as it is."""
 
     name: str
     weights: tuple[str, str]  # w13, w2: int32, 8 nibbles per word along in
@@ -119,6 +121,9 @@ class ExpertFormat:
     k_first: bool
     # Tensors per expert that the loader writes and the repack drops.
     extra: tuple[str, ...] = ()
+    # The dtype the grouped GEMM tells the weight format by: E2M1 bytes viewed
+    # as int8 are decoded as int4, without an error.
+    kernel_dtype: torch.dtype = torch.int8
 
 
 GPTQ_INT4 = ExpertFormat(
@@ -135,8 +140,16 @@ CT_PACKED_INT4 = ExpertFormat(
     k_first=False,
     extra=("w13_weight_shape", "w2_weight_shape", "w13_bias", "w2_bias"),
 )
-_FORMATS = (GPTQ_INT4, CT_PACKED_INT4)
-# Every per-expert parameter that gets a slow-slot twin, in either format.
+# uint8 ``[E, out, in/2]`` E2M1 pairs and ``[E, out, in/32]`` E8M0 scales.
+MXFP4 = ExpertFormat(
+    "MXFP4",
+    ("w13_weight", "w2_weight"),
+    ("w13_weight_scale", "w2_weight_scale"),
+    k_first=False,
+    kernel_dtype=torch.float4_e2m1fn_x2,
+)
+_FORMATS = (GPTQ_INT4, CT_PACKED_INT4, MXFP4)
+# Every per-expert parameter that gets a slow-slot twin, in any format.
 _EXPERT_PARAMS = tuple(
     dict.fromkeys(name for f in _FORMATS for name in (*f.weights, *f.scales, *f.extra))
 )
@@ -197,11 +210,28 @@ def selects_expert_tiers(offload_config: "OffloadConfig") -> bool:
     return bool(selected)
 
 
-def _tier_config() -> "OffloadConfig | None":
+def _is_decoder_layer(layer_name: str, num_hidden_layers: int) -> bool:
+    """Whether ``layer_name`` is a decoder layer of the model being built. A
+    draft's layers are not: it numbers them from the target's layer count up,
+    past the end of the target's config and of its own."""
+    match = _LAYER_RE.search(layer_name)
+    return match is not None and int(match.group(1)) < num_hidden_layers
+
+
+def _tier_config(layer_name: str) -> "OffloadConfig | None":
     from vllm.config import get_current_vllm_config_or_none
 
     config = get_current_vllm_config_or_none()
     if config is None or not selects_expert_tiers(config.offload_config):
+        return None
+    # Before the EPLB check: a draft is built with EPLB off.
+    text_config = config.model_config.hf_text_config
+    if not _is_decoder_layer(layer_name, text_config.num_hidden_layers):
+        logger.info_once(
+            "--cpu-offload-per-expert: %s is not a decoder layer; its experts "
+            "stay in VRAM",
+            layer_name,
+        )
         return None
     if not config.parallel_config.enable_eplb:
         raise ValueError(
@@ -211,9 +241,17 @@ def _tier_config() -> "OffloadConfig | None":
     return config.offload_config
 
 
-def _int4_geometry(quant_method: Any) -> tuple[int, int]:
-    """(group size, values per int32) of a method's int4 experts: GPTQ keeps
+def _is_mxfp4(quant_method: Any) -> bool:
+    from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
+
+    return isinstance(quant_method, Mxfp4MoEMethod)
+
+
+def _group_geometry(quant_method: Any) -> tuple[int, int]:
+    """(group size, values per int32) of a method's 4-bit experts: GPTQ keeps
     them on its quant config, compressed-tensors on the method itself."""
+    if _is_mxfp4(quant_method):
+        return 32, 8  # the OCP MX block
     if hasattr(quant_method, "weight_quant"):
         return int(quant_method.group_size), int(quant_method.packed_factor)
     quant_config = quant_method.quant_config
@@ -229,9 +267,9 @@ def expert_bytes(
     """One routed expert's packed weights and scales, as
     ``AutoGPTQMoEMethod.create_weights`` (or the compressed-tensors WNA16
     method, the same numbers N-first) lays them out: int32-packed weights,
-    ``params_dtype`` scales per group."""
+    ``params_dtype`` scales per group. MXFP4 has one byte per scale."""
     w13_out = quant_method.moe.w13_num_shards * intermediate_size_per_partition
-    group_size, pack = _int4_geometry(quant_method)
+    group_size, pack = _group_geometry(quant_method)
     groups13 = groups2 = 1
     if group_size != -1:
         groups13 = hidden_size // group_size
@@ -240,7 +278,8 @@ def expert_bytes(
         hidden_size // pack * w13_out
         + intermediate_size_per_partition // pack * hidden_size
     ) * torch.int32.itemsize
-    scales = (groups13 * w13_out + groups2 * hidden_size) * params_dtype.itemsize
+    scale_size = 1 if _is_mxfp4(quant_method) else params_dtype.itemsize
+    scales = (groups13 * w13_out + groups2 * hidden_size) * scale_size
     return qweight + scales
 
 
@@ -994,6 +1033,10 @@ class ExpertTiers:
             for key, weight_name, scales_name in zip(
                 ("w13", "w2"), fmt.weights, fmt.scales
             ):
+                if fmt is MXFP4:
+                    self.slow[key] = _pin(twins.pop(weight_name).data)
+                    self.slow[f"{key}_scales"] = _pin(twins.pop(scales_name).data)
+                    continue
                 self.slow[key] = _repack_int4_pinned(
                     twins.pop(weight_name).data, device, rows, k_first=fmt.k_first
                 )
@@ -1006,7 +1049,7 @@ class ExpertTiers:
         # qzeros: symmetric int4 has none on XPU; weight_shape: the shapes the
         # loader checked, not kernel material
         del twins
-        if fmt is not GPTQ_INT4:
+        if fmt is CT_PACKED_INT4:
             logger.info_once(
                 "Expert tiers: %s int4 experts; pinned rows laid out from the "
                 "loaded [E, out, in/8] words without a transpose, the bytes the "
@@ -1913,6 +1956,12 @@ class ExpertTiers:
             }
             self._topk = int(topk)
             self._impl_common = dict(common)
+            kernel_dtype = self.expert_format.kernel_dtype
+            sw13, sw2 = self.slow_views["w13"], self.slow_views["w2"]
+            if self.expert_format is MXFP4:
+                # The constructor reads the recipe from the weights' dtype.
+                w1, w2 = w1.view(kernel_dtype), w2.view(kernel_dtype)
+                sw13, sw2 = sw13.view(kernel_dtype), sw2.view(kernel_dtype)
             fast = XpuFusedMoe(
                 w13=w1,
                 w13_scales=w1_scale,
@@ -1931,7 +1980,7 @@ class ExpertTiers:
             # `_adopt_fast_rows` below hands these rows to the reserved device
             # range, because only the committed rows have memory behind them.
             # Fast tier only, never `slow`: `slow.w13` is reassigned to
-            # `sw13.view(torch.int8)` below, and a `.view()` does not inherit
+            # `sw13.view(kernel_dtype)` below, and a `.view()` does not inherit
             # the `xpu_fused_moe` marker set on `sw13`, so `prepack_weights`
             # would not see it and would relayout slow rows that are already
             # in kernel layout. `XPUExperts._prepack` is not reused: `xpu_moe`
@@ -1942,8 +1991,7 @@ class ExpertTiers:
                 if not is_weights_pre_processed():
                     prepack()
                 self._prepacked_impl = fast
-            sw13, sw2 = self.slow_views["w13"], self.slow_views["w2"]
-            # already signed int4, in kernel layout
+            # already signed int4 or E2M1, in kernel layout
             sw13.xpu_fused_moe = True  # type: ignore[attr-defined]
             slow = XpuFusedMoe(
                 w13=sw13,
@@ -1957,7 +2005,7 @@ class ExpertTiers:
                 **common,
             )
             # Sizes come from the uint8 view; the kernel reads packed int4 as int8.
-            slow.w13, slow.w2 = sw13.view(torch.int8), sw2.view(torch.int8)
+            slow.w13, slow.w2 = sw13.view(kernel_dtype), sw2.view(kernel_dtype)
             slow.w13._vllm_is_uva_offloaded = True
             slow.w2._vllm_is_uva_offloaded = True
             self._impls = (fast, slow)
@@ -2137,7 +2185,8 @@ class ExpertTiers:
             parts[0] = parts[0][: self.num_fast]
             parts[1] = parts[1][:pinned]
             parts = [p.view(p.shape[0], -1) for p in parts]
-            if parts[0].dtype != parts[1].dtype:  # packed int4: int8 vs uint8
+            # packed int4: int8 vs uint8; MXFP4: EPLB copies plain bytes
+            if parts[0].dtype != parts[1].dtype or self.expert_format is MXFP4:
                 parts = [p.view(torch.uint8) for p in parts]
             if self.store_binding is not None:
                 # placed by this object, through the expert store
@@ -2732,7 +2781,7 @@ def slot_tensor_bytes(
     """Bytes of each of the four tensors of one expert in kernel layout
     (signed int4 pairs per byte, ``params_dtype`` scales), in unit order."""
     w13_out = quant_method.moe.w13_num_shards * intermediate_size_per_partition
-    group_size, _ = _int4_geometry(quant_method)
+    group_size, _ = _group_geometry(quant_method)
     groups13 = groups2 = 1
     if group_size != -1:
         groups13 = hidden_size // group_size
@@ -2890,6 +2939,9 @@ def tier_expert_format(quant_method: Any) -> tuple[ExpertFormat | None, str]:
        transposed (``[out, in/8]``, value + 8, low nibble first), so after the
        method's post-load step the card rows hold the same bytes as for GPTQ,
        and the pinned rows, the store and the CPU tier take them unchanged.
+    3. MXFP4 (``Mxfp4MoEMethod`` on the XPU backend with unquantized
+       activations), no expert bias: the loaded bytes are the kernels'. Pinned
+       rows only, no expert store and no CPU tier (:func:`maybe_tier`).
     """
     from vllm.model_executor.layers.quantization.auto_gptq import AutoGPTQMoEMethod
 
@@ -2897,6 +2949,19 @@ def tier_expert_format(quant_method: Any) -> tuple[ExpertFormat | None, str]:
         if quant_method.quant_config.weight_bits != 4:
             return None, f"{quant_method.quant_config.weight_bits}-bit weights"
         return GPTQ_INT4, ""
+    if _is_mxfp4(quant_method):
+        from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+            Mxfp4MoeBackend,
+        )
+
+        why = None
+        if quant_method.mxfp4_backend != Mxfp4MoeBackend.XPU:
+            why = f"backend {quant_method.mxfp4_backend}, not XPU"
+        elif quant_method.activation_key is not None:
+            why = "quantized activations"
+        elif quant_method.moe.has_bias:
+            why = "experts with a bias"
+        return (MXFP4, "") if why is None else (None, why)
     try:
         from vllm.model_executor.layers.fused_moe.oracle.int_wna16 import (
             WNA16MoEBackend,
@@ -2924,6 +2989,24 @@ def tier_expert_format(quant_method: Any) -> tuple[ExpertFormat | None, str]:
     return CT_PACKED_INT4, ""
 
 
+def _tiered_layers(vllm_config: Any) -> int:
+    """MoE decoder layers this rank holds, the number its budget is divided by:
+    those of its pipeline stage (the split ``make_layers`` builds), without the
+    dense ones where the config tells them apart (``is_moe_layer``)."""
+    text_config = vllm_config.model_config.hf_text_config
+    start, end = 0, text_config.num_hidden_layers
+    if vllm_config.parallel_config.pipeline_parallel_size > 1:
+        from vllm.distributed.parallel_state import get_pp_group
+        from vllm.distributed.utils import get_pp_indices
+
+        pp = get_pp_group()
+        start, end = get_pp_indices(end, pp.rank_in_group, pp.world_size)
+    is_moe_layer = getattr(text_config, "is_moe_layer", None)
+    if is_moe_layer is None:
+        return end - start
+    return sum(bool(is_moe_layer(i)) for i in range(start, end))
+
+
 def maybe_tier(
     layer_name: str,
     moe_config: Any,
@@ -2932,38 +3015,33 @@ def maybe_tier(
     moe_quant_params: dict[str, Any],
 ) -> ExpertTiers | None:
     """Tiers for this layer, or None: the setting is off or doesn't apply."""
-    config = _tier_config()
+    config = _tier_config(layer_name)
     if config is None:
         return None
     expert_format, refusal = tier_expert_format(quant_method)
     if expert_format is None:
         logger.warning_once(
-            "--cpu-offload-per-expert supports int4 GPTQ and compressed-tensors "
-            "pack-quantized int4 experts only; %s experts stay in VRAM%s",
+            "--cpu-offload-per-expert supports int4 GPTQ, compressed-tensors "
+            "pack-quantized int4 and MXFP4 experts only; %s experts stay in VRAM%s",
             type(quant_method).__name__,
             f" ({refusal})" if refusal else "",
         )
         return None
     if expert_format is not GPTQ_INT4:
         logger.info_once(
-            "--cpu-offload-per-expert: %s int4 experts (group %d) enter the "
+            "--cpu-offload-per-expert: %s%s experts (group %d) enter the "
             "expert tiers",
             expert_format.name,
-            _int4_geometry(quant_method)[0],
+            "" if expert_format is MXFP4 else " int4",
+            _group_geometry(quant_method)[0],
         )
-    if _LAYER_RE.search(layer_name) is None:
-        logger.info_once(
-            "--cpu-offload-per-expert: %s is not a decoder layer; its experts "
-            "stay in VRAM",
-            layer_name,
-        )
-        return None
     num_global = moe_config.num_experts  # logical + redundant: EPLB's slots
     local_of = {g: expert_map_manager.map_global_to_local(g) for g in range(num_global)}
     num_local = sum(1 for slot in local_of.values() if slot >= 0)
     from vllm.config import get_current_vllm_config
 
-    num_layers = get_current_vllm_config().model_config.hf_text_config.num_hidden_layers
+    vllm_config = get_current_vllm_config()
+    num_layers = _tiered_layers(vllm_config)
     bytes_each = expert_bytes(
         quant_method,
         moe_quant_params["hidden_size"],
@@ -2976,6 +3054,19 @@ def maybe_tier(
     if num_slow == 0:
         return None
     num_pinned = pinned_slots(config, num_layers, bytes_each, num_slow)
+    store_config = _store_config()
+    if expert_format is MXFP4 and num_pinned < num_slow:
+        raise ValueError(
+            f"--cpu-offload-pinned-gb {config.uva.cpu_offload_pinned_gb} pins "
+            f"{num_pinned} of the {num_slow} expert slots per layer that are off "
+            "the card, and the CPU does not compute MXFP4 experts: drop it, or "
+            "raise it to --cpu-offload-gb"
+        )
+    if expert_format is MXFP4 and store_config is not None:
+        raise ValueError(
+            "--expert-store-config does not hold MXFP4 experts: drop it (the "
+            "slots off the card stay in pinned host memory)"
+        )
     logger.info_once(
         "--cpu-offload-per-expert: --cpu-offload-gb %s: %d of %d expert slots per "
         "layer per rank in host memory (%d B each, %d layers); EPLB places the "
@@ -2987,7 +3078,6 @@ def maybe_tier(
         num_layers,
     )
     binding = None
-    store_config = _store_config()
     if store_config is not None:
         binding = _store_binding(
             store_config,
@@ -2997,7 +3087,7 @@ def maybe_tier(
             moe_quant_params,
             local_of,
             num_global,
-            num_layers,
+            vllm_config.model_config.hf_text_config.num_hidden_layers,
         )
     if num_pinned < num_slow:
         if binding is None:

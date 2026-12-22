@@ -885,6 +885,12 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 routing_tables=layer._expert_routing_tables(),
             )
             self.moe_kernel.fused_experts.keep_constants(layer)
+            # Expert slots in tiers (XPU, --cpu-offload-per-expert): pin the
+            # slots loaded into CPU twins and wire the kernel. The call below
+            # then leaves the weights to the tiers.
+            tiers = getattr(layer, "expert_tiers", None)
+            if tiers is not None:
+                tiers.finalize(layer, self.moe_kernel)
             self.moe_kernel.fused_experts.process_weights_after_loading(layer)
 
     def dequantize_weight(

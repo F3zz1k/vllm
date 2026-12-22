@@ -264,6 +264,7 @@ class Env:
         )
         parallel = SimpleNamespace(
             enable_eplb=True,
+            pipeline_parallel_size=1,
             eplb_config=SimpleNamespace(max_moves_per_rank=min(2, spare)),
         )
         vllm_config = SimpleNamespace(

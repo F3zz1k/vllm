@@ -144,7 +144,9 @@ def _arm(monkeypatch, tmp_path, name, check_pairs=False, last_twice=False):
         monkeypatch.setattr(rt, "finish_pairs_async", checked)
     experts = xpu_moe.XPUExperts.__new__(xpu_moe.XPUExperts)
     experts.tiers = tiers
-    experts.moe_config = type("C", (), {"ep_size": 1, "ep_rank": 0})()
+    experts.moe_config = type(
+        "C", (), {"ep_size": 1, "ep_rank": 0, "activation": None}
+    )()
     experts.impl_apply_kwargs = {}
     experts.combine_explicit = False
     experts.combine_mode = "split"

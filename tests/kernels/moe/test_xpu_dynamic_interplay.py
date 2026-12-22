@@ -161,7 +161,7 @@ def run(mode, fast_set, cpu_set):
     experts.impl_apply_kwargs = {}
     experts.combine_mode = mode
     experts.placement_trace = None
-    experts.moe_config = SimpleNamespace(ep_size=1, ep_rank=0)
+    experts.moe_config = SimpleNamespace(ep_size=1, ep_rank=0, activation=None)
     experts._tier_impls = lambda w1, w2, topk: (Impl(fast_map), Impl(slow_map))
     out = torch.empty(T, H, dtype=bf)
     experts._apply_tiered(out, x, None, None, topk_w, topk_ids)

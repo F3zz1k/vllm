@@ -995,8 +995,6 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 raise NotImplementedError(
                     "XPU MoE LoRA does not run on tiered experts."
                 )
-            if self._relu2_clamp_hooks():
-                raise NotImplementedError("XPU tiered experts do not run CLAMPED_RELU2_NO_MUL.")
             self._apply_tiered(output, hidden_states, w1, w2, topk_weights, topk_ids)
             return
         if self.fused_moe_impl is None or (
@@ -1235,6 +1233,11 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         if self.placement_trace is not None and self.placement_trace.active():
             self.placement_trace.record(tiers, topk_ids, topk_weights)
         cpu = getattr(tiers, "cpu", None)
+        clamp = self._relu2_clamp_hooks()
+        if clamp and cpu is not None:
+            raise NotImplementedError(
+                "The CPU expert tier does not run CLAMPED_RELU2_NO_MUL."
+            )
         mode = self._tiered_combine_mode(cpu)
         if cpu is not None and mode != "split":
             # VLLM_CPU_EXPERTS_EDDY: while a step's book is open, rows that
@@ -1263,6 +1266,7 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 topk_ids=topk_ids,
                 output_hook=captured[0],
                 **self.impl_apply_kwargs,
+                **clamp,
             )
             # The slow call's own sum lands here and is not used.
             slow_out = torch.empty_like(output)
@@ -1273,6 +1277,7 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 topk_ids=topk_ids,
                 output_hook=captured[1],
                 **self.impl_apply_kwargs,
+                **clamp,
             )
             sources = [c.source() for c in captured]
             if pending is not None:
@@ -1329,6 +1334,7 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             topk_weights=topk_weights,
             topk_ids=topk_ids,
             **self.impl_apply_kwargs,
+            **clamp,
         )
         slow_out = torch.empty_like(output)
         # Large steps read the slow tier from a device copy
@@ -1339,6 +1345,7 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             topk_weights=topk_weights,
             topk_ids=topk_ids,
             **self.impl_apply_kwargs,
+            **clamp,
         )
         output.add_(slow_out)
         if pending is not None:

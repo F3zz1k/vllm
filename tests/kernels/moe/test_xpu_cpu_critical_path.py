@@ -347,7 +347,7 @@ def test_the_layer_sum_is_the_same_bits(monkeypatch, tmp_path, op):
         for tiers, ids, x in _calls(env):
             experts = xpu_moe.XPUExperts.__new__(xpu_moe.XPUExperts)
             experts.tiers = tiers
-            experts.moe_config = SimpleNamespace(ep_size=1, ep_rank=0)
+            experts.moe_config = SimpleNamespace(ep_size=1, ep_rank=0, activation=None)
             experts.impl_apply_kwargs = {}
             experts.combine_explicit = False
             experts.combine_mode = "split"

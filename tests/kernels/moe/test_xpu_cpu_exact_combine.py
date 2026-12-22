@@ -140,7 +140,7 @@ def run(mode, explicit, fast_set, cpu_set, stage_set=frozenset()):
     experts.combine_mode = mode
     experts.combine_explicit = explicit
     experts.placement_trace = None
-    experts.moe_config = SimpleNamespace(ep_size=1, ep_rank=0)
+    experts.moe_config = SimpleNamespace(ep_size=1, ep_rank=0, activation=None)
     impls = (Impl(emap_of(fast_set), log), Impl(emap_of(slow_set), log))
     experts._tier_impls = lambda w1, w2, topk: impls
     out = torch.empty(T, H, dtype=bf)

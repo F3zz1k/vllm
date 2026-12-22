@@ -77,7 +77,7 @@ def _experts(tiers):
 
     e = xpu_moe.XPUExperts.__new__(xpu_moe.XPUExperts)
     e.tiers = tiers
-    e.moe_config = SimpleNamespace(ep_size=1, ep_rank=0)
+    e.moe_config = SimpleNamespace(ep_size=1, ep_rank=0, activation=None)
     e.impl_apply_kwargs = {}
     e.combine_explicit = False
     e.combine_mode = "split"
