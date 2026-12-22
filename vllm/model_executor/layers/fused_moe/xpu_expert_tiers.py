@@ -305,15 +305,20 @@ class _PinnedArena:
     The pinned allocator rounds each block up to a power of two, which can waste
     up to half of a layer's slow slots. Chunks of exactly 2^30 B are not
     rounded, so ``--cpu-offload-gb`` is close to the host memory it takes.
+    One tensor of a large model's slow tier can be most of a 1 GiB chunk (0.77
+    GiB on Mistral 5 Flash), so while ``budget`` bytes are still expected the
+    chunks are as large as the rest of it allows, up to 4 GiB.
 
     The arena lives as long as the process: releasing a model does not free its
     chunks, and a second model loaded in the same process adds chunks to it.
     """
 
     CHUNK = 1 << 30
+    MAX_CHUNK = 1 << 32
     ALIGN = 4096
 
     def __init__(self) -> None:
+        self.budget = 0
         self.chunks: list[torch.Tensor] = []
         self.used: list[int] = []
         self.total = 0
@@ -324,9 +329,10 @@ class _PinnedArena:
             if used + nbytes <= self.chunks[i].numel():
                 break
         else:
-            size = (
-                self.CHUNK if nbytes <= self.CHUNK else 1 << (nbytes - 1).bit_length()
-            )
+            rest = min(self.budget - self.total, self.MAX_CHUNK)
+            size = self.CHUNK if rest < self.CHUNK else 1 << (rest.bit_length() - 1)
+            if nbytes > size:
+                size = 1 << (nbytes - 1).bit_length()
             self.chunks.append(
                 torch.empty(size, dtype=torch.uint8, device="cpu", pin_memory=True)
             )
@@ -3095,6 +3101,7 @@ def maybe_tier(
             "--expert-store-config does not hold MXFP4 experts: drop it (the "
             "slots off the card stay in pinned host memory)"
         )
+    _ARENA.budget = num_pinned * num_layers * bytes_each
     logger.info_once(
         "--cpu-offload-per-expert: --cpu-offload-gb %s: %d of %d expert slots per "
         "layer per rank in host memory (%d B each, %d layers); EPLB places the "

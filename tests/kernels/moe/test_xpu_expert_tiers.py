@@ -290,6 +290,31 @@ def test_arena_packs_blocks_into_chunks(monkeypatch):
     assert big.numel() == 1 << 17
 
 
+def test_arena_packs_large_tensors_within_its_budget(monkeypatch):
+    # Mistral 5 Flash, 18 GiB per rank: 150 host experts in each of 11 layers
+    monkeypatch.setattr(torch, "empty", lambda n, **k: _FakeChunk(n))
+    arena = xt._PinnedArena()
+    shapes = [(150, 1536, 3584), (150, 1536, 3584), (150, 7168, 48), (150, 1536, 224)]
+    arena.budget = 11 * sum(torch.Size(s).numel() for s in shapes)
+    for shape in shapes * 11:
+        arena.empty(shape, torch.uint8)
+    assert arena.budget / 2**30 < arena.gib <= 19
+
+
+class _FakeChunk:
+    def __init__(self, n):
+        self.n = n
+
+    def numel(self):
+        return self.n
+
+    def __getitem__(self, _):
+        return self
+
+    def view(self, _):
+        return self
+
+
 def test_remap_unrouted_uses_an_expert_this_rank_does_not_own():
     ids = torch.tensor([[-1, 3], [7, -1]])
     assert xt.remap_unrouted(ids, 16, 0).tolist() == [[15, 3], [7, 15]]
