@@ -187,6 +187,59 @@ class PPBroadcast(ABC):
         later steps."""
         return False
 
+    def take_finish(self) -> Callable[[], None] | None:
+        """What must run before the last `recv`'s tensors are read, in step
+        order. None if waiting for the stream it was called on is enough."""
+        return None
+
+
+class HostBroadcast(PPBroadcast):
+    """`PPBroadcast` through host memory, over the CPU group of the PP broadcast
+    group.
+
+    oneCCL receives a broadcast in a kernel that busy-waits on the compute
+    engine until the last rank sends. A receive is posted steps ahead, so while
+    the last stage ran a long prefill the earlier stages' engines were held for
+    seconds, and past the driver's 5 s job timeout the device was lost."""
+
+    def __init__(self, specs: dict[str, BroadcastSpec], device: torch.device) -> None:
+        self.device = device
+        self.dtypes = {k: dtype for k, (dtype, _) in specs.items()}
+        self._finish: Callable[[], None] | None = None
+
+    def _broadcast(self, host: torch.Tensor) -> "Handle":
+        from vllm.distributed.parallel_state import get_pp_broadcast_group
+
+        group = get_pp_broadcast_group()
+        return torch.distributed.broadcast(
+            host, src=group.ranks[-1], group=group.cpu_group, async_op=True
+        )
+
+    def send(self, tensors: dict[str, torch.Tensor]) -> None:
+        for t in tensors.values():
+            self._broadcast(t.contiguous().cpu())
+
+    def recv(self, shapes: dict[str, tuple[int, ...]]) -> dict[str, torch.Tensor]:
+        out, pending = {}, []
+        for k, shape in shapes.items():
+            out[k] = torch.empty(shape, dtype=self.dtypes[k], device=self.device)
+            host = torch.empty(
+                shape, dtype=self.dtypes[k], pin_memory=self.device.type != "cpu"
+            )
+            pending.append((out[k], host, self._broadcast(host)))
+
+        def finish() -> None:
+            for dst, host, work in pending:
+                work.wait()
+                dst.copy_(host, non_blocking=True)
+
+        self._finish = finish
+        return out
+
+    def take_finish(self) -> Callable[[], None] | None:
+        finish, self._finish = self._finish, None
+        return finish
+
 
 class NcclBroadcast(PPBroadcast):
     """`PPBroadcast` over the PP broadcast group."""

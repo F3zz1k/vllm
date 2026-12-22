@@ -11,7 +11,7 @@ import pytest
 import torch
 
 from vllm.distributed import parallel_state
-from vllm.distributed.pp_transport import NcclBroadcast, PPBroadcast
+from vllm.distributed.pp_transport import HostBroadcast, NcclBroadcast, PPBroadcast
 from vllm.v1.worker.gpu import pp_utils
 
 
@@ -251,6 +251,48 @@ def test_nccl_receive_is_deferred_only_after_one_on_the_device_group(monkeypatch
 
     group.device_group = Mock()
     assert not broadcast.can_defer_recv()
+
+
+def _host_broadcast_rank(rank: int, world_size: int, init: str) -> None:
+    torch.distributed.init_process_group(
+        "gloo", init_method=init, rank=rank, world_size=world_size
+    )
+    group = Mock(
+        ranks=list(range(world_size)),
+        cpu_group=torch.distributed.new_group(backend="gloo"),
+    )
+    parallel_state.get_pp_broadcast_group = lambda: group
+    broadcast = HostBroadcast(
+        {"tokens": (torch.int64, 4), "counts": (torch.int32, 4)}, torch.device("cpu")
+    )
+    steps = [
+        {"tokens": torch.arange(4) + step, "counts": torch.full((2, 2), step).int()}
+        for step in range(3)
+    ]
+    if rank == world_size - 1:
+        # Every receive is posted before the first send.
+        torch.distributed.barrier()
+        for step in steps:
+            broadcast.send(step)
+    else:
+        received = []
+        for _ in steps:
+            out = broadcast.recv({"tokens": (4,), "counts": (2, 2)})
+            received.append((out, broadcast.take_finish()))
+        assert broadcast.take_finish() is None
+        torch.distributed.barrier()
+        for want, (out, finish) in zip(steps, received):
+            finish()
+            assert all(torch.equal(out[k], want[k]) for k in want)
+    torch.distributed.barrier()
+    torch.distributed.destroy_process_group()
+
+
+def test_host_broadcast_receives_are_posted_ahead_without_blocking(tmp_path):
+    """Receives of several steps can be outstanding, and complete in order."""
+    torch.multiprocessing.spawn(
+        _host_broadcast_rank, args=(3, f"file://{tmp_path}/init"), nprocs=3
+    )
 
 
 @pytest.mark.parametrize("pp_size", [2, 4])

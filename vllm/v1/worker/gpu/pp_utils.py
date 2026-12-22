@@ -3,6 +3,7 @@
 """Pipeline Parallelism utils for V2 Model Runner."""
 
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import cast
 
@@ -11,7 +12,12 @@ import torch
 
 import vllm.envs as envs
 from vllm.distributed.parallel_state import get_pp_group, get_tp_group
-from vllm.distributed.pp_transport import BroadcastSpec, NcclBroadcast, PPBroadcast
+from vllm.distributed.pp_transport import (
+    BroadcastSpec,
+    HostBroadcast,
+    NcclBroadcast,
+    PPBroadcast,
+)
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
@@ -38,6 +44,8 @@ class PendingRecv:
     # detect requests aborted since then.
     gen_at_receive_np: np.ndarray  # [num_reqs]
     draft_tokens: torch.Tensor | None = None  # [num_reqs, num_speculative_steps]
+    # Complete the receives (see `PPBroadcast.take_finish`).
+    finish: tuple[Callable[[], None], ...] = ()
 
 
 @dataclass(slots=True)
@@ -128,7 +136,9 @@ class PPHandler:
                 "drafts": (torch.int64, n * num_speculative_steps)
             }
         self.broadcasts: dict[str, PPBroadcast] = {
-            name: NcclBroadcast(specs, device)
+            name: (HostBroadcast if device.type == "xpu" else NcclBroadcast)(
+                specs, device
+            )
             for name, specs in self.broadcast_specs.items()
         }
         # Whether sampled tokens were broadcast this step.
@@ -356,6 +366,8 @@ class PPHandler:
             self._post_recvs(1)
         if slot is None:
             return None
+        for finish in slot.finish:
+            finish()
 
         # Skip requests which did not need sampled output and/or those already
         # finished. The post_update kernel skips the -1 entries.
@@ -435,12 +447,14 @@ class PPHandler:
                     "counts": (2, num_reqs),
                 }
             )
+            finish = [self.broadcasts["sampled"].take_finish()]
             sampled_tokens, combined = received["tokens"], received["counts"]
             draft_tokens = None
             if recv.recv_drafts:
                 draft_tokens = self.broadcasts["drafts"].recv(
                     {"drafts": (num_reqs, self.num_speculative_steps)}
                 )["drafts"]
+                finish.append(self.broadcasts["drafts"].take_finish())
             event = self.broadcast_stream.record_event()
             num_sampled, num_rejected = combined.unbind(dim=0)
             # Must record_stream since these were allocated on broadcast stream but
@@ -459,6 +473,7 @@ class PPHandler:
             recv.need_sampled_mask,
             recv.gen_at_receive_np,
             draft_tokens,
+            tuple(f for f in finish if f is not None),
         )
 
     def broadcast(
