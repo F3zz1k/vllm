@@ -11,41 +11,11 @@
 // the expert cache) gets a list and events of its own.
 //
 // Build: gcc -O2 -shared -fPIC -o libl0copy.so l0copy.c -lze_loader (the image: /opt/b70/libl0copy.so)
-//
-// Also here, off unless VLLM_XPU_KEEP_L0_MODULES=1: keep every kernel module alive. Triton builds a kernel, and
-// builds it again with the large register file when it spills, destroying the first module while the GPU runs. In
-// overlapping steps that hung a kernel on the GPU (device lost): 11 of 14 cold starts of a TP=2 x PP=3 engine
-// failed, none of 4 with the modules kept. They are few (under 50 per process) and small.
-#define _GNU_SOURCE
-#include <dlfcn.h>
 #include <level_zero/ze_api.h>
-#include <level_zero/ze_ddi.h>
 #include <level_zero/layers/zel_tracing_api.h>
 #include <level_zero/layers/zel_tracing_register_cb.h>
 #include <stdint.h>
 #include <stdlib.h>
-
-static int keep_modules(void)
-{
-    const char *v = getenv("VLLM_XPU_KEEP_L0_MODULES");
-    return v && v[0] == '1';
-}
-
-ze_result_t ZE_APICALL zeModuleDestroy(ze_module_handle_t module)
-{
-    if (keep_modules())
-        return ZE_RESULT_SUCCESS;
-    ze_pfnModuleDestroy_t next = (ze_pfnModuleDestroy_t)dlsym(RTLD_NEXT, "zeModuleDestroy");
-    return next ? next(module) : ZE_RESULT_ERROR_UNINITIALIZED;
-}
-
-ze_result_t ZE_APICALL zeKernelDestroy(ze_kernel_handle_t kernel)
-{
-    if (keep_modules())
-        return ZE_RESULT_SUCCESS;
-    ze_pfnKernelDestroy_t next = (ze_pfnKernelDestroy_t)dlsym(RTLD_NEXT, "zeKernelDestroy");
-    return next ? next(kernel) : ZE_RESULT_ERROR_UNINITIALIZED;
-}
 
 static ze_context_handle_t ctx;  // context of the last device allocation
 
