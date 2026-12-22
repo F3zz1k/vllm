@@ -3076,6 +3076,12 @@ def maybe_tier(
 
     vllm_config = get_current_vllm_config()
     num_layers = _tiered_layers(vllm_config)
+    stage = 0
+    if vllm_config.parallel_config.pipeline_parallel_size > 1:
+        from vllm.distributed.parallel_state import get_pp_group
+
+        stage = get_pp_group().rank_in_group
+    budget_gb = config.uva.expert_budget_gb(stage)
     bytes_each = expert_bytes(
         quant_method,
         moe_quant_params["hidden_size"],
@@ -3083,7 +3089,7 @@ def maybe_tier(
         moe_quant_params["params_dtype"],
     )
     num_slow = budget_slow_slots(
-        config.uva.cpu_offload_gb, num_layers, bytes_each, num_local
+        budget_gb, num_layers, bytes_each, num_local
     )
     if num_slow == 0:
         return None
@@ -3106,7 +3112,7 @@ def maybe_tier(
         "--cpu-offload-per-expert: --cpu-offload-gb %s: %d of %d expert slots per "
         "layer per rank in host memory (%d B each, %d layers); EPLB places the "
         "experts",
-        config.uva.cpu_offload_gb,
+        budget_gb,
         num_slow,
         num_local,
         bytes_each,

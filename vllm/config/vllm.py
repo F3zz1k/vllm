@@ -1804,6 +1804,28 @@ class VllmConfig:
                 uva.cpu_offload_gb,
             )
 
+    def _verify_offload_per_stage(self) -> None:
+        uva = self.offload_config.uva
+        per_stage = uva.cpu_offload_gb_per_stage
+        if per_stage is None:
+            return
+        stages = self.parallel_config.pipeline_parallel_size
+        if len(per_stage) != stages or min(per_stage) <= 0:
+            raise ValueError(
+                "--cpu-offload-gb-per-stage needs one budget above 0 for each of "
+                f"the {stages} pipeline stages, got {per_stage}"
+            )
+        if not uva.cpu_offload_per_expert or uva.cpu_offload_gb <= 0:
+            raise ValueError(
+                "--cpu-offload-gb-per-stage divides the budget of "
+                "--cpu-offload-per-expert: set that and --cpu-offload-gb too"
+            )
+        if uva.cpu_offload_pinned_gb is not None:
+            raise ValueError(
+                "--cpu-offload-gb-per-stage does not work with "
+                "--cpu-offload-pinned-gb, which is one value for all stages"
+            )
+
     def _verify_expert_cache(self) -> None:
         """``--cpu-offload-expert-cache`` moves the experts of the pinned tiers
         itself: nothing else may place them or address their rows."""
@@ -2020,6 +2042,7 @@ class VllmConfig:
                 self.parallel_config, self.offload_config
             )
         self._verify_cpu_experts()
+        self._verify_offload_per_stage()
         self._verify_expert_cache()
 
         self._check_supports_watermarking()

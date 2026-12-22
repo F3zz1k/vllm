@@ -34,6 +34,11 @@ class UVAOffloadConfig:
     This uses UVA (Unified Virtual Addressing) for zero-copy access.
     """
 
+    cpu_offload_gb_per_stage: list[float] | None = None
+    """With `cpu_offload_per_expert` and pipeline parallelism: the budget of
+    each pipeline stage in GiB per GPU, in place of `cpu_offload_gb`. Stages
+    differ in what else they keep on the device (layers, a draft model)."""
+
     cpu_offload_params: set[str] = Field(default_factory=set)
     """The set of parameter name segments to target for CPU offloading.
     Unmatched parameters are not offloaded. If this set is empty, parameters
@@ -146,6 +151,11 @@ class UVAOffloadConfig:
                 "cpu_offload_cache_checksum",
             },
         )
+
+    def expert_budget_gb(self, stage: int) -> float:
+        """The host budget of the expert slots of a pipeline stage's ranks."""
+        per_stage = self.cpu_offload_gb_per_stage
+        return self.cpu_offload_gb if per_stage is None else per_stage[stage]
 
     def expert_cache_options(self) -> "CacheOptions | None":
         """The expert cache's settings, or None when it is off."""

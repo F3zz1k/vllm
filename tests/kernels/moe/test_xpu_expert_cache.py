@@ -1059,3 +1059,30 @@ def test_the_cache_follows_sessions_on_the_card(monkeypatch):
     assert int(card.bad) == 0 and cache.stats["checksum_failures"] == 0
     # 24 experts called, 40 on the card: all of them after each change
     assert min(h[-1] for h in hits) > 0.99
+
+
+def test_budget_per_stage():
+    from vllm.config import VllmConfig
+    from vllm.config.offload import UVAOffloadConfig
+
+    def check(stages, **kw):
+        uva = UVAOffloadConfig(cpu_offload_gb=19, cpu_offload_per_expert=True)
+        for k, v in kw.items():
+            setattr(uva, k, v)
+        config = SimpleNamespace(
+            offload_config=SimpleNamespace(uva=uva),
+            parallel_config=SimpleNamespace(pipeline_parallel_size=stages),
+        )
+        VllmConfig._verify_offload_per_stage(config)
+        return [uva.expert_budget_gb(i) for i in range(stages)]
+
+    assert check(3) == [19, 19, 19]
+    assert check(3, cpu_offload_gb_per_stage=[17.5, 20, 19]) == [17.5, 20, 19]
+    for bad in (
+        dict(cpu_offload_gb_per_stage=[20, 20]),
+        dict(cpu_offload_gb_per_stage=[20, 0, 20]),
+        dict(cpu_offload_gb_per_stage=[20, 20, 20], cpu_offload_per_expert=False),
+        dict(cpu_offload_gb_per_stage=[20, 20, 20], cpu_offload_pinned_gb=5),
+    ):
+        with pytest.raises(ValueError, match="per-stage"):
+            check(3, **bad)

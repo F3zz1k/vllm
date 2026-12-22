@@ -601,6 +601,9 @@ class EngineArgs:
     disable_sliding_window: bool = ModelConfig.disable_sliding_window
     offload_backend: OffloadBackend = OffloadConfig.offload_backend
     cpu_offload_gb: float = UVAOffloadConfig.cpu_offload_gb
+    cpu_offload_gb_per_stage: list[float] | None = (
+        UVAOffloadConfig.cpu_offload_gb_per_stage
+    )
     cpu_offload_params: set[str] = get_field(UVAOffloadConfig, "cpu_offload_params")
     cpu_offload_per_expert: bool = UVAOffloadConfig.cpu_offload_per_expert
     cpu_offload_stage_min_tokens: int = UVAOffloadConfig.cpu_offload_stage_min_tokens
@@ -1584,6 +1587,9 @@ class EngineArgs:
             "--offload-backend", **offload_kwargs["offload_backend"]
         )
         offload_group.add_argument("--cpu-offload-gb", **uva_kwargs["cpu_offload_gb"])
+        offload_group.add_argument(
+            "--cpu-offload-gb-per-stage", **uva_kwargs["cpu_offload_gb_per_stage"]
+        )
         offload_group.add_argument(
             "--cpu-offload-params", **uva_kwargs["cpu_offload_params"]
         )
@@ -3120,6 +3126,7 @@ class EngineArgs:
             offload_backend=self.offload_backend,
             uva=UVAOffloadConfig(
                 cpu_offload_gb=self.cpu_offload_gb,
+                cpu_offload_gb_per_stage=self.cpu_offload_gb_per_stage,
                 cpu_offload_params=self.cpu_offload_params,
                 cpu_offload_per_expert=self.cpu_offload_per_expert,
                 cpu_offload_stage_min_tokens=self.cpu_offload_stage_min_tokens,
