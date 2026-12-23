@@ -56,9 +56,8 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 # An expert enters the card when its decayed count exceeds the leaving one's by
-# this factor and this many calls, so near-equal experts do not trade places.
+# this factor and ``min_gain`` calls, so near-equal experts do not trade places.
 _HYSTERESIS = 1.25
-_MIN_GAIN = 0.5
 _READBACKS = 8  # steps whose counts may wait for the planner; more are dropped
 _LOG_EVERY_S = 60.0
 _SUM_WORDS = 512  # 8-byte words per block sum of the row checksum
@@ -73,6 +72,7 @@ class CacheOptions:
     spare_rows: int = 2
     checksum: bool = True
     swaps_per_layer: int = 1
+    min_gain: float = 0.5
 
 
 @dataclass
@@ -175,8 +175,16 @@ class CacheRows:
 class SwapPlanner:
     """Decayed calls per slot, and the swaps they ask for."""
 
-    def __init__(self, layers: int, slots: int, half_life: float, per_layer: int = 1):
+    def __init__(
+        self,
+        layers: int,
+        slots: int,
+        half_life: float,
+        per_layer: int = 1,
+        min_gain: float = 0.5,
+    ):
         self.per_layer = min(per_layer, slots)
+        self.min_gain = min_gain
         self.decay = 0.5 ** (1.0 / half_life)
         self.score = np.zeros((layers, slots), dtype=np.float32)
 
@@ -196,7 +204,7 @@ class SwapPlanner:
         cold = np.argsort(on, 1, kind="stable")[:, :n]
         # The n-th hottest pays for the n-th coldest. A slot that may not move
         # is infinitely bad on its side, so its pair never gains.
-        gain = np.take_along_axis(off, hot, 1) - _MIN_GAIN
+        gain = np.take_along_axis(off, hot, 1) - self.min_gain
         gain -= _HYSTERESIS * np.take_along_axis(on, cold, 1)
         best = np.argsort(-gain, axis=None, kind="stable")
         pairs = zip(*np.unravel_index(best, gain.shape))
@@ -268,7 +276,11 @@ class ExpertCache:
             len(self.tiers), *shape, options.spare_rows, self.ops.done
         )
         self.planner = SwapPlanner(
-            len(self.tiers), shape[0], options.half_life, options.swaps_per_layer
+            len(self.tiers),
+            shape[0],
+            options.half_life,
+            options.swaps_per_layer,
+            options.min_gain,
         )
         self.checksums = self._load_checksums() if options.checksum else None
         self._lock = threading.Lock()  # the row state, between the two threads
@@ -289,7 +301,7 @@ class ExpertCache:
         logger.info(
             "Expert cache: %d layers, %d of %d expert slots per layer on the card, "
             "%d spare rows per layer on each side (%.2f GiB), at most %d swaps "
-            "per step (%d per layer), half-life %g steps, row checksums %s.",
+            "per step (%d per layer) from a gain of %g calls, half-life %g steps, row checksums %s.",
             len(self.tiers),
             shape[1],
             shape[0],
@@ -297,6 +309,7 @@ class ExpertCache:
             len(self.tiers) * options.spare_rows * self.expert_bytes / 2**30,
             options.swaps,
             options.swaps_per_layer,
+            options.min_gain,
             options.half_life,
             "on" if options.checksum else "off",
         )

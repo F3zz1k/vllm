@@ -112,6 +112,11 @@ class UVAOffloadConfig:
     cpu_offload_cache_swaps_per_layer: int = Field(default=1, ge=1)
     """Expert cache: the most experts exchanged per step in one layer. More than
     `cpu_offload_cache_spare_rows` never run at once."""
+    cpu_offload_cache_min_gain: float = Field(default=0.5, ge=0)
+    """Expert cache: the decayed calls by which an expert off the device must
+    lead the one it replaces (on top of a factor of 1.25). An exchange slows the
+    running step: while a card writes to host memory, the others on its uplink
+    read from it at a fraction of their rate."""
     cpu_offload_cache_half_life: float = Field(default=64.0, gt=0)
     """Expert cache: decode steps after which a call counts half."""
     cpu_offload_cache_spare_rows: int = Field(default=2, ge=1)
@@ -151,6 +156,7 @@ class UVAOffloadConfig:
                 "cpu_offload_pinned_gb",
                 "cpu_offload_cache_swaps",
                 "cpu_offload_cache_swaps_per_layer",
+                "cpu_offload_cache_min_gain",
                 "cpu_offload_cache_half_life",
                 "cpu_offload_cache_checksum",
             },
@@ -171,6 +177,7 @@ class UVAOffloadConfig:
             swaps=self.cpu_offload_cache_swaps,
             swaps_per_layer=self.cpu_offload_cache_swaps_per_layer,
             half_life=self.cpu_offload_cache_half_life,
+            min_gain=self.cpu_offload_cache_min_gain,
             spare_rows=self.cpu_offload_cache_spare_rows,
             checksum=self.cpu_offload_cache_checksum,
         )
