@@ -1035,12 +1035,11 @@ class ParallelConfig:
                 or self.prefill_context_parallel_size > 1
                 or self.enable_elastic_ep
                 or self.enable_ep_weight_filter
-                or not self.enable_eplb
-                or self.eplb_config.rebalance
+                or (self.enable_eplb and self.eplb_config.rebalance)
             ):
                 raise ValueError(
-                    "VLLM_XPU_MOE_SPLIT_EXPERTS=1 needs --enable-eplb with "
-                    "'{\"rebalance\": false}', one data-parallel and one "
+                    "VLLM_XPU_MOE_SPLIT_EXPERTS=1 needs --eplb-config "
+                    "'{\"rebalance\": false}' with EPLB, one data-parallel and one "
                     "prefill-context rank, no elastic EP and no "
                     "--enable-ep-weight-filter (every rank reads a slice of "
                     "every expert)."
