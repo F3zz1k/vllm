@@ -144,6 +144,13 @@ class UVAExpertStager:
             if ring is None:
                 ring = self._rings[key] = _PrefetchRing(weight, slot)
             return ring.stage(weight)
+        buf = self.buffer(weight, slot)
+        buf.copy_(weight, non_blocking=True)
+        return buf
+
+    def buffer(self, weight: torch.Tensor, slot: str) -> torch.Tensor:
+        """The buffer all layers' ``slot`` weights of this shape are copied to."""
+        key = (slot, tuple(weight.shape), weight.stride(), weight.dtype, weight.device)
         buf = self._buffers.get(key)
         if buf is None:
             # First allocated by the profiling run, so the KV cache accounts
@@ -159,7 +166,6 @@ class UVAExpertStager:
                 tuple(weight.shape),
                 weight.dtype,
             )
-        buf.copy_(weight, non_blocking=True)
         return buf
 
 
@@ -222,6 +228,16 @@ class UVAOffloader(BaseOffloader):
         self, weight: torch.Tensor, num_tokens: int, slot: str
     ) -> torch.Tensor:
         return self.expert_stager.maybe_stage(weight, num_tokens, slot)
+
+    def stage_buffer(self, weight: torch.Tensor, slot: str) -> torch.Tensor | None:
+        stager = self.expert_stager
+        if (
+            stager.min_tokens == 0
+            or stager.prefetch
+            or not getattr(weight, "_vllm_is_uva_offloaded", False)
+        ):
+            return None
+        return stager.buffer(weight, slot)
 
     def wrap_modules(
         self,

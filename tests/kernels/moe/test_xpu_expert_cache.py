@@ -936,10 +936,29 @@ def _replay_while_moving(card, flips, seconds=400.0) -> dict:
     }
 
 
+@pytest.fixture
+def staging():
+    """An offloader that stages steps of 64 tokens and more."""
+    from vllm.model_executor.offloader import get_offloader, set_offloader
+    from vllm.model_executor.offloader.uva import UVAOffloader
+
+    previous, offloader = get_offloader(), UVAOffloader(0, stage_min_tokens=64)
+    set_offloader(offloader)
+    yield offloader
+    torch.xpu.synchronize()
+    set_offloader(previous)
+
+
 @_on_card
+@pytest.mark.parametrize("copy_in, tokens", [(False, 1), (True, 1), (True, 3)])
 @torch.inference_mode()
-def test_replayed_graphs_stay_bit_equal_while_experts_change_places(monkeypatch):
-    card = _Card(monkeypatch)
+def test_replayed_graphs_stay_bit_equal_while_experts_change_places(
+    monkeypatch, staging, copy_in, tokens
+):
+    """In place, and with the host rows copied in (VLLM_XPU_EXPERT_COPY_IN)."""
+    monkeypatch.setenv("VLLM_XPU_EXPERT_COPY_IN", str(int(copy_in)))
+    card = _Card(monkeypatch, tokens=tokens)
+    assert bool(staging.expert_stager._buffers) == copy_in
     for k in range(len(card.x)):
         card.step(k)
     assert int(card.bad) == 0

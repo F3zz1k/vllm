@@ -4,6 +4,7 @@ import os
 
 import torch
 
+import vllm.envs as envs
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
@@ -165,6 +166,14 @@ class XPUWorker(Worker):
             visible_device_index = (
                 current_platform.logical_device_id_to_visible_device_id(self.local_rank)
             )
+            if envs.VLLM_XPU_RANK_DEVICES:
+                order = [int(i) for i in envs.VLLM_XPU_RANK_DEVICES.split(",")]
+                if sorted(order) != list(range(torch.accelerator.device_count())):
+                    raise ValueError(
+                        f"VLLM_XPU_RANK_DEVICES={envs.VLLM_XPU_RANK_DEVICES} must "
+                        "name every visible device once"
+                    )
+                visible_device_index = order[self.local_rank]
             self.device = torch.device(f"xpu:{visible_device_index}")
             current_platform.set_device(self.device)
             current_platform.check_if_supports_dtype(self.model_config.dtype)

@@ -121,6 +121,66 @@ def staged_impl(impl: "XpuFusedMoe", num_tokens: int, slot: str) -> "XpuFusedMoe
     return impl
 
 
+_COPY_WORDS = 2048  # 8-byte words per work-item group of _copy_rows_kernel
+
+
+@triton.jit(do_not_specialize=["num_global"])
+def _flag_rows_kernel(ids_ptr, map_ptr, flags_ptr, num_global):
+    e = tl.load(ids_ptr + tl.program_id(0))
+    if (e >= 0) & (e < num_global):
+        r = tl.load(map_ptr + e)
+        if r >= 0:
+            tl.store(flags_ptr + r, 1)
+
+
+@triton.jit(do_not_specialize=["words"])
+def _copy_rows_kernel(dst_ptr, src_ptr, flags_ptr, words, BLOCK: tl.constexpr):
+    r = tl.program_id(0)
+    if tl.load(flags_ptr + r) == 0:
+        return
+    offs = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    m = offs < words
+    at = r.to(tl.int64) * words + offs
+    tl.store(dst_ptr + at, tl.load(src_ptr + at, mask=m, other=0), mask=m)
+
+
+def copy_in_impl(
+    impl: "XpuFusedMoe", topk_ids: torch.Tensor, slot: str
+) -> "XpuFusedMoe":
+    """``impl`` reading the host rows ``topk_ids`` routes to from the staging
+    buffers, which this call fills (VLLM_XPU_EXPERT_COPY_IN). A copy kernel
+    keeps more reads in flight over the bus than the grouped GEMM does in
+    place. Its launches do not depend on the routing, so a graph captures them;
+    the layers share the buffers in stream order, as in ``staged_impl``."""
+    from vllm.model_executor.offloader.base import get_offloader
+
+    offloader = get_offloader()
+    pairs = []
+    for field in _STAGED_FIELDS:
+        src = getattr(impl, field, None)
+        if src is None:
+            continue
+        dst = offloader.stage_buffer(src, f"{slot}.{field}")
+        if dst is None:
+            return impl
+        pairs.append((field, dst, src))
+    ids = topk_ids.contiguous()
+    rows = pairs[0][2].shape[0]
+    flags = torch.zeros(rows, dtype=torch.int32, device=ids.device)
+    _flag_rows_kernel[(ids.numel(),)](
+        ids, impl.expert_map, flags, impl.expert_map.shape[0]
+    )
+    impl = copy.copy(impl)
+    for field, dst, src in pairs:
+        to, frm = (t.view(torch.uint8).view(rows, -1).view(torch.int64) for t in (dst, src))
+        words = frm.shape[1]
+        _copy_rows_kernel[(rows, triton.cdiv(words, _COPY_WORDS))](
+            to, frm, flags, words, BLOCK=_COPY_WORDS
+        )
+        setattr(impl, field, dst)
+    return impl
+
+
 # n_ids is not specialised: one compiled variant serves every batch size.
 @triton.jit(do_not_specialize=["n_ids"])
 def _sentinel_ids_kernel(
@@ -1283,7 +1343,10 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             )
             # The slow call's own sum lands here and is not used.
             slow_out = torch.empty_like(output)
-            staged_impl(slow, hidden_states.size(0), "slow").apply(
+            slow_impl = staged_impl(slow, hidden_states.size(0), "slow")
+            if slow_impl is slow and envs.VLLM_XPU_EXPERT_COPY_IN:
+                slow_impl = copy_in_impl(slow, topk_ids, "slow")
+            slow_impl.apply(
                 output=slow_out,
                 hidden_states=hidden_states,
                 topk_weights=topk_weights,

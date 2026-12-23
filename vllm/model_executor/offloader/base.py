@@ -103,6 +103,11 @@ class BaseOffloader(ABC):
         """
         return weight
 
+    def stage_buffer(self, weight: torch.Tensor, slot: str) -> torch.Tensor | None:
+        """The device buffer `maybe_stage` copies ``weight`` into, for a caller
+        that fills the rows it needs itself. None without staging."""
+        return None
+
     def invalidate_staged(self) -> None:  # noqa: B027
         """Weights returned by `maybe_stage` were changed in place: copies
         made ahead of time (prefetch) must be made again."""

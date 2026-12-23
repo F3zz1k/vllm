@@ -69,6 +69,8 @@ if TYPE_CHECKING:
     VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB: int = 2048
     VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN: int = 8192
     VLLM_XPU_PP_MICROBATCH: bool = True
+    VLLM_XPU_EXPERT_COPY_IN: bool = False
+    VLLM_XPU_RANK_DEVICES: str = ""
     VLLM_DISTRIBUTED_USE_SPLIT_GROUP: bool = False
     VLLM_XLA_USE_SPMD: bool = False
     VLLM_WORKER_MULTIPROC_METHOD: Literal["fork", "spawn"] = "fork"
@@ -1021,6 +1023,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # decide to disable it when they needed.
     "VLLM_XPU_PP_MICROBATCH": lambda: bool(
         int(os.getenv("VLLM_XPU_PP_MICROBATCH", "1"))
+    ),
+    # The visible device of each local rank, comma separated ("0,4,1,2,3,5");
+    # empty: rank i on device i. Places a pipeline stage's ranks on different
+    # host links, whatever order the driver lists the cards in.
+    "VLLM_XPU_RANK_DEVICES": lambda: os.getenv("VLLM_XPU_RANK_DEVICES", ""),
+    # Steps too small to stage every offloaded expert copy the host rows they
+    # route to into the staging buffers instead of reading them in place.
+    "VLLM_XPU_EXPERT_COPY_IN": lambda: bool(
+        int(os.getenv("VLLM_XPU_EXPERT_COPY_IN", "0"))
     ),
     # When True, GroupCoordinator constructs its CPU/device subgroups via
     # ``torch.distributed.split_group(backend=...)``
