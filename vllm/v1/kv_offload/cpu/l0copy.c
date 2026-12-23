@@ -19,10 +19,13 @@
 
 static ze_context_handle_t ctx;  // context of the last device allocation
 
+#define BOUNCE (16u << 20)
+
 struct l0list {
     ze_command_list_handle_t list;
     ze_event_handle_t *events;
     int num_events;
+    char *bounce;  // device memory, BOUNCE bytes
 };
 
 static void alloc_epilogue(ze_mem_alloc_device_params_t *p, ze_result_t r, void *ud, void **inst)
@@ -77,8 +80,11 @@ int l0copy_open(void *ptr, int n, struct l0list **out)
                               ZE_EVENT_SCOPE_FLAG_HOST};
         if ((r = zeEventCreate(pool, &ed, &events[i]))) return 0x900 | r;
     }
+    ze_device_mem_alloc_desc_t dd = {ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC, NULL, 0, 0};
+    void *bounce = NULL;
+    if ((r = zeMemAllocDevice(ctx, &dd, BOUNCE, 1 << 16, dev, &bounce))) return 0xe00 | r;
     if (!(*out = malloc(sizeof(**out)))) return 0x800;
-    **out = (struct l0list){list, events, n};
+    **out = (struct l0list){list, events, n, bounce};
     return 0;
 }
 
@@ -96,27 +102,58 @@ void *l0copy_host_alloc(uint64_t size)
 // of device writes loses about 48 ns at the root port at each change of die: 6.15 GB/s for a plain copy, 14.35 split
 // like this, and reads by the other cards on that port get their share back. A host without this interleave loses
 // nothing measurable from 64 KiB up; smaller copies are faster whole.
+//
+// The driver's 2D copy keeps only 32 bits of an address's offset in its allocation: past 4 GiB it copies other memory
+// (compute-runtime 26.40, silently). So the rows come from an allocation known to end below that, else through a
+// buffer of our own, and a host address past it is copied whole.
 #define STRIPE 512u
 #define SPLIT_MIN (64u << 10)
-static ze_result_t copy_to_host(ze_command_list_handle_t list, char *dst, const char *src, uint64_t size,
+
+static int below_4g(const void *ptr, uint64_t size)
+{
+    void *base = NULL;
+    size_t n = 0;
+    return !zeMemGetAddressRange(ctx, ptr, &base, &n) && base &&
+           (uint64_t)((const char *)ptr - (const char *)base) + size < 1ull << 32;
+}
+
+static ze_result_t copy_stripes(ze_command_list_handle_t list, char *dst, const char *src, uint32_t rows,
                                 ze_event_handle_t ev)
 {
-    const uint64_t pitch = 2 * STRIPE, max_rows = 1u << 20;
+    const uint32_t pitch = 2 * STRIPE;
+    ze_result_t r = ZE_RESULT_SUCCESS;
+    for (uint32_t x = 0; x < pitch && !r; x += STRIPE) {
+        ze_copy_region_t reg = {x, 0, 0, STRIPE, rows, 1};
+        r = zeCommandListAppendMemoryCopyRegion(list, dst, &reg, pitch, 0, src, &reg, pitch, 0, x ? ev : NULL, 0, NULL);
+    }
+    return r;
+}
+
+static ze_result_t copy_to_host(struct l0list *l, char *dst, const char *src, uint64_t size, ze_event_handle_t ev)
+{
+    const uint64_t pitch = 2 * STRIPE;
     uint64_t head = -(uintptr_t)dst & (pitch - 1), rows = (size - head) / pitch, tail = size - head - rows * pitch;
     ze_result_t r;
-    if (head && (r = zeCommandListAppendMemoryCopy(list, dst, src, head, NULL, 0, NULL))) return r;
+    if (!below_4g(dst, size)) return zeCommandListAppendMemoryCopy(l->list, dst, src, size, ev, 0, NULL);
+    if (head && (r = zeCommandListAppendMemoryCopy(l->list, dst, src, head, NULL, 0, NULL))) return r;
     dst += head;
     src += head;
-    if (tail && (r = zeCommandListAppendMemoryCopy(list, dst + rows * pitch, src + rows * pitch, tail, NULL, 0, NULL)))
+    if (tail && (r = zeCommandListAppendMemoryCopy(l->list, dst + rows * pitch, src + rows * pitch, tail, NULL, 0,
+                                                   NULL)))
         return r;
-    for (; rows; rows -= rows < max_rows ? rows : max_rows, dst += max_rows * pitch, src += max_rows * pitch) {
-        uint32_t n = (uint32_t)(rows < max_rows ? rows : max_rows);
-        for (uint32_t x = 0; x < pitch; x += STRIPE) {
-            ze_copy_region_t reg = {x, 0, 0, STRIPE, n, 1};
-            if ((r = zeCommandListAppendMemoryCopyRegion(list, dst, &reg, pitch, 0, src, &reg, pitch, 0,
-                                                         x && rows <= max_rows ? ev : NULL, 0, NULL)))
+    int direct = below_4g(src, rows * pitch);
+    for (uint64_t n; rows; rows -= n, dst += n * pitch, src += n * pitch) {
+        n = rows < BOUNCE / pitch ? rows : BOUNCE / pitch;
+        const char *from = src;
+        if (!direct) {
+            // The buffer is reused: its last reader ends before it is filled, and the fill before it is read.
+            if ((r = zeCommandListAppendBarrier(l->list, NULL, 0, NULL)) ||
+                (r = zeCommandListAppendMemoryCopy(l->list, l->bounce, src, n * pitch, NULL, 0, NULL)) ||
+                (r = zeCommandListAppendBarrier(l->list, NULL, 0, NULL)))
                 return r;
+            from = l->bounce;
         }
+        if ((r = copy_stripes(l->list, dst, from, (uint32_t)n, n == rows ? ev : NULL))) return r;
     }
     return ZE_RESULT_SUCCESS;
 }
@@ -136,7 +173,7 @@ int l0copy_copy_async(struct l0list *l, void **dst, void **src, uint64_t *size, 
     for (int i = 0; i < n; i++) {
         ze_event_handle_t done = i == n - 1 ? l->events[ev] : NULL;
         if (size[i] >= SPLIT_MIN && on_device(src[i]) && !on_device(dst[i]))
-            r = copy_to_host(l->list, dst[i], src[i], size[i], done);
+            r = copy_to_host(l, dst[i], src[i], size[i], done);
         else
             r = zeCommandListAppendMemoryCopy(l->list, dst[i], src[i], size[i], done, 0, NULL);
         if (r) return 0xc00 | r;
