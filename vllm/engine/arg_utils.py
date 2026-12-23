@@ -611,6 +611,9 @@ class EngineArgs:
     cpu_offload_pinned_gb: float | None = UVAOffloadConfig.cpu_offload_pinned_gb
     cpu_offload_expert_cache: bool = UVAOffloadConfig.cpu_offload_expert_cache
     cpu_offload_cache_swaps: int = UVAOffloadConfig.cpu_offload_cache_swaps
+    cpu_offload_cache_swaps_per_layer: int = (
+        UVAOffloadConfig.cpu_offload_cache_swaps_per_layer
+    )
     cpu_offload_cache_half_life: float = UVAOffloadConfig.cpu_offload_cache_half_life
     cpu_offload_cache_spare_rows: int = UVAOffloadConfig.cpu_offload_cache_spare_rows
     cpu_offload_cache_checksum: bool = UVAOffloadConfig.cpu_offload_cache_checksum
@@ -1610,6 +1613,7 @@ class EngineArgs:
         for name in (
             "cpu_offload_expert_cache",
             "cpu_offload_cache_swaps",
+            "cpu_offload_cache_swaps_per_layer",
             "cpu_offload_cache_half_life",
             "cpu_offload_cache_spare_rows",
             "cpu_offload_cache_checksum",
@@ -3134,6 +3138,9 @@ class EngineArgs:
                 cpu_offload_pinned_gb=self.cpu_offload_pinned_gb,
                 cpu_offload_expert_cache=self.cpu_offload_expert_cache,
                 cpu_offload_cache_swaps=self.cpu_offload_cache_swaps,
+                cpu_offload_cache_swaps_per_layer=(
+                    self.cpu_offload_cache_swaps_per_layer
+                ),
                 cpu_offload_cache_half_life=self.cpu_offload_cache_half_life,
                 cpu_offload_cache_spare_rows=self.cpu_offload_cache_spare_rows,
                 cpu_offload_cache_checksum=self.cpu_offload_cache_checksum,

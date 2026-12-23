@@ -1274,6 +1274,7 @@ class FusedMoEParallelConfig:
         use_ep = (
             dp_size_ * pcp_size_ * tp_size_ > 1
             and vllm_parallel_config.enable_expert_parallel
+            and not vllm_parallel_config.split_experts
         )
 
         dp_size = dp_size_

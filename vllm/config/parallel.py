@@ -1029,6 +1029,23 @@ class ParallelConfig:
                 )
             self.numa_bind = True
 
+        if self.split_experts:
+            if (
+                self.data_parallel_size > 1
+                or self.prefill_context_parallel_size > 1
+                or self.enable_elastic_ep
+                or self.enable_ep_weight_filter
+                or not self.enable_eplb
+                or self.eplb_config.rebalance
+            ):
+                raise ValueError(
+                    "VLLM_XPU_MOE_SPLIT_EXPERTS=1 needs --enable-eplb with "
+                    "'{\"rebalance\": false}', one data-parallel and one "
+                    "prefill-context rank, no elastic EP and no "
+                    "--enable-ep-weight-filter (every rank reads a slice of "
+                    "every expert)."
+                )
+
         if self.enable_eplb:
             if not current_platform.supports_eplb():
                 raise ValueError(
@@ -1319,6 +1336,12 @@ class ParallelConfig:
             and self.tensor_parallel_size > 1
             and self.data_parallel_size > 1
         )
+
+    @property
+    def split_experts(self) -> bool:
+        """Whether experts are sliced over the tensor-parallel ranks although
+        expert parallelism is on (VLLM_XPU_MOE_SPLIT_EXPERTS, see envs.py)."""
+        return self.enable_expert_parallel and envs.VLLM_XPU_MOE_SPLIT_EXPERTS
 
     @property
     def use_all2all(self) -> bool:

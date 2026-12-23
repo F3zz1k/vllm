@@ -72,6 +72,7 @@ class CacheOptions:
     half_life: float = 64.0
     spare_rows: int = 2
     checksum: bool = True
+    swaps_per_layer: int = 1
 
 
 @dataclass
@@ -174,7 +175,8 @@ class CacheRows:
 class SwapPlanner:
     """Decayed calls per slot, and the swaps they ask for."""
 
-    def __init__(self, layers: int, slots: int, half_life: float):
+    def __init__(self, layers: int, slots: int, half_life: float, per_layer: int = 1):
+        self.per_layer = min(per_layer, slots)
         self.decay = 0.5 ** (1.0 / half_life)
         self.score = np.zeros((layers, slots), dtype=np.float32)
 
@@ -184,15 +186,25 @@ class SwapPlanner:
         self.score += counts
 
     def choose(self, fast: np.ndarray, busy: np.ndarray) -> list[tuple[int, int, int]]:
-        """(layer, hot, cold), at most one per layer: the most called slot off
-        the card against the least called one on it, largest gain first."""
-        layers = np.arange(len(fast))
+        """(layer, hot, cold), at most ``per_layer`` per layer: the most called
+        slots off the card against the least called ones on it, largest gain
+        first."""
         off = np.where(fast | busy, -np.inf, self.score)
         on = np.where(fast & ~busy, self.score, np.inf)
-        hot, cold = off.argmax(1), on.argmin(1)
-        gain = off[layers, hot] - _HYSTERESIS * on[layers, cold] - _MIN_GAIN
-        best = np.argsort(-gain, kind="stable")
-        return [(int(i), int(hot[i]), int(cold[i])) for i in best if gain[i] > 0]
+        n = self.per_layer
+        hot = np.argsort(-off, 1, kind="stable")[:, :n]
+        cold = np.argsort(on, 1, kind="stable")[:, :n]
+        # The n-th hottest pays for the n-th coldest. A slot that may not move
+        # is infinitely bad on its side, so its pair never gains.
+        gain = np.take_along_axis(off, hot, 1) - _MIN_GAIN
+        gain -= _HYSTERESIS * np.take_along_axis(on, cold, 1)
+        best = np.argsort(-gain, axis=None, kind="stable")
+        pairs = zip(*np.unravel_index(best, gain.shape))
+        return [
+            (int(i), int(hot[i, j]), int(cold[i, j]))
+            for i, j in pairs
+            if gain[i, j] > 0
+        ]
 
 
 def row_checksums(parts: Sequence[torch.Tensor]) -> torch.Tensor:
@@ -255,7 +267,9 @@ class ExpertCache:
         self.rows = CacheRows(
             len(self.tiers), *shape, options.spare_rows, self.ops.done
         )
-        self.planner = SwapPlanner(len(self.tiers), shape[0], options.half_life)
+        self.planner = SwapPlanner(
+            len(self.tiers), shape[0], options.half_life, options.swaps_per_layer
+        )
         self.checksums = self._load_checksums() if options.checksum else None
         self._lock = threading.Lock()  # the row state, between the two threads
         self._ready: list[Swap] = []  # copied and checked, not yet flipped
@@ -275,13 +289,14 @@ class ExpertCache:
         logger.info(
             "Expert cache: %d layers, %d of %d expert slots per layer on the card, "
             "%d spare rows per layer on each side (%.2f GiB), at most %d swaps "
-            "per step, half-life %g steps, row checksums %s.",
+            "per step (%d per layer), half-life %g steps, row checksums %s.",
             len(self.tiers),
             shape[1],
             shape[0],
             options.spare_rows,
             len(self.tiers) * options.spare_rows * self.expert_bytes / 2**30,
             options.swaps,
+            options.swaps_per_layer,
             options.half_life,
             "on" if options.checksum else "off",
         )

@@ -479,7 +479,7 @@ class RuntimeControl:
     def _spec_set(
         self, args: dict[str, Any], check_only: bool = False
     ) -> dict[str, Any]:
-        from vllm.v1.spec_decode.metrics import SpecDecodingStats
+        from vllm.v1.metrics.spec_decode import SpecDecodingStats
 
         scheduler = self.engine.scheduler
         known = {"num_speculative_tokens", "enabled", "reset_stats"}

@@ -107,8 +107,11 @@ class UVAOffloadConfig:
     then depends on timing, so the experts' outputs are summed independently of
     it (VLLM_XPU_MOE_COMBINE=rank) unless that variable is set."""
     cpu_offload_cache_swaps: int = Field(default=8, ge=1)
-    """Expert cache: the most experts exchanged per step and rank, at most one
-    per layer. Each costs two copies of an expert over the bus."""
+    """Expert cache: the most experts exchanged per step and rank. Each costs
+    two copies of an expert over the bus."""
+    cpu_offload_cache_swaps_per_layer: int = Field(default=1, ge=1)
+    """Expert cache: the most experts exchanged per step in one layer. More than
+    `cpu_offload_cache_spare_rows` never run at once."""
     cpu_offload_cache_half_life: float = Field(default=64.0, gt=0)
     """Expert cache: decode steps after which a call counts half."""
     cpu_offload_cache_spare_rows: int = Field(default=2, ge=1)
@@ -147,6 +150,7 @@ class UVAOffloadConfig:
                 # asks for is part of the compilation config's own factors
                 "cpu_offload_pinned_gb",
                 "cpu_offload_cache_swaps",
+                "cpu_offload_cache_swaps_per_layer",
                 "cpu_offload_cache_half_life",
                 "cpu_offload_cache_checksum",
             },
@@ -165,6 +169,7 @@ class UVAOffloadConfig:
 
         return CacheOptions(
             swaps=self.cpu_offload_cache_swaps,
+            swaps_per_layer=self.cpu_offload_cache_swaps_per_layer,
             half_life=self.cpu_offload_cache_half_life,
             spare_rows=self.cpu_offload_cache_spare_rows,
             checksum=self.cpu_offload_cache_checksum,

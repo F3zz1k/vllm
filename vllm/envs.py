@@ -71,6 +71,7 @@ if TYPE_CHECKING:
     VLLM_XPU_PP_MICROBATCH: bool = True
     VLLM_XPU_EXPERT_COPY_IN: bool = False
     VLLM_XPU_RANK_DEVICES: str = ""
+    VLLM_XPU_MOE_SPLIT_EXPERTS: bool = False
     VLLM_DISTRIBUTED_USE_SPLIT_GROUP: bool = False
     VLLM_XLA_USE_SPMD: bool = False
     VLLM_WORKER_MULTIPROC_METHOD: Literal["fork", "spawn"] = "fork"
@@ -1030,6 +1031,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_XPU_RANK_DEVICES": lambda: os.getenv("VLLM_XPU_RANK_DEVICES", ""),
     # Steps too small to stage every offloaded expert copy the host rows they
     # route to into the staging buffers instead of reading them in place.
+    # With --enable-expert-parallel and EPLB's static placement: slice every
+    # expert over the tensor-parallel ranks (as without expert parallelism)
+    # instead of giving each rank whole experts. Every rank is an EP group of
+    # one, so the expert tiers and their cache place slices, and a layer reads
+    # the same number of host bytes on every card.
+    "VLLM_XPU_MOE_SPLIT_EXPERTS": lambda: bool(
+        int(os.getenv("VLLM_XPU_MOE_SPLIT_EXPERTS", "0"))
+    ),
     "VLLM_XPU_EXPERT_COPY_IN": lambda: bool(
         int(os.getenv("VLLM_XPU_EXPERT_COPY_IN", "0"))
     ),

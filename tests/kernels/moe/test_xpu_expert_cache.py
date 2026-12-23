@@ -57,6 +57,17 @@ def test_one_swap_per_layer_hottest_against_coldest_largest_gain_first():
     assert planner.choose(fast, busy) == [(1, 2, 1)]
 
 
+def test_several_swaps_per_layer_pair_the_hottest_with_the_coldest():
+    planner = xc.SwapPlanner(2, 6, 64.0, per_layer=2)
+    planner.add(np.array([[1, 0, 5, 9, 7, 8], [9, 9, 9, 0, 8, 1]]))
+    fast = np.array([[1, 1, 1, 0, 0, 0]] * 2, dtype=bool)
+    busy = np.zeros_like(fast)
+    # layer 0: 9 for 0, 8 for 1; never a third. layer 1: nothing gains
+    assert planner.choose(fast, busy) == [(0, 3, 1), (0, 5, 0)]
+    busy[0, [3, 1]] = True  # in a swap already: the next pairs
+    assert planner.choose(fast, busy) == [(0, 5, 0), (0, 4, 2)]
+
+
 def test_near_equal_experts_do_not_trade_places():
     planner, fast, busy = _planner([[100, 110]], [[1, 0]])
     assert planner.choose(fast, busy) == []
@@ -631,17 +642,17 @@ def test_the_flags_reach_the_options(monkeypatch):
     off = _config(uva={"cpu_offload_expert_cache": False})
     assert off.offload_config.uva.expert_cache_options() is None
     assert _config().offload_config.uva.expert_cache_options() == xc.CacheOptions()
-    given = {"swaps": "4", "half-life": "32", "spare-rows": "3"}
+    given = {"swaps": "4", "half-life": "32", "spare-rows": "3", "swaps-per-layer": "2"}
     flags = [x for k, v in given.items() for x in (f"--cpu-offload-cache-{k}", v)]
     flags += ["--cpu-offload-expert-cache", "--no-cpu-offload-cache-checksum"]
     args = parser.parse_args(flags)
-    names = ("swaps", "half_life", "spare_rows", "checksum")
+    names = ("swaps", "half_life", "spare_rows", "checksum", "swaps_per_layer")
     uva = {
         f"cpu_offload_cache_{n}": getattr(args, f"cpu_offload_cache_{n}") for n in names
     }
     assert args.cpu_offload_expert_cache
     options = _config(uva=uva).offload_config.uva.expert_cache_options()
-    assert options == xc.CacheOptions(4, 32.0, 3, False)
+    assert options == xc.CacheOptions(4, 32.0, 3, False, 2)
 
 
 def _eplb_with_cache(monkeypatch, **eplb):

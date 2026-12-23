@@ -2486,6 +2486,9 @@ def initialize_model_parallel(
             .unbind(0)
         )
         group_ranks = [x.tolist() for x in group_ranks]
+        if parallel_config.split_experts:
+            # Every rank holds a slice of every expert: EP groups of one.
+            group_ranks = [[r] for ranks in group_ranks for r in ranks]
         use_all2all = parallel_config.use_all2all
         if enable_elastic_ep:
             with _elastic_join_warmup_ctx():

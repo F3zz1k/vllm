@@ -2058,8 +2058,11 @@ class Scheduler(SchedulerInterface):
         # Dynamic speculative decoding: compute optimal K
         num_spec_tokens_to_schedule = self.num_spec_tokens
         if self.dynamic_sd_lookup is not None and len(num_scheduled_tokens) > 0:
+            # The load, not this step's batch: with pipeline parallelism the
+            # running requests are spread over several steps in flight.
+            load = max(len(num_scheduled_tokens), len(self.running))
             num_spec_tokens_to_schedule = self.dynamic_sd_lookup[
-                len(num_scheduled_tokens)
+                min(load, len(self.dynamic_sd_lookup) - 1)
             ]
         if self.spec_tokens_cap is not None:
             num_spec_tokens_to_schedule = min(
