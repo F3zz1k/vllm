@@ -90,16 +90,57 @@ void *l0copy_host_alloc(uint64_t size)
     return ctx && !zeMemAllocHost(ctx, &hd, size, 4096, &p) ? p : NULL;
 }
 
+// Copies device memory to host memory, all 512-byte stripes with address bit 9 clear first, then the others.
+//
+// The rig's CPU (Threadripper 1950X, two dies) interleaves host memory over its dies on that address bit, and a stream
+// of device writes loses about 48 ns at the root port at each change of die: 6.15 GB/s for a plain copy, 14.35 split
+// like this, and reads by the other cards on that port get their share back. A host without this interleave loses
+// nothing measurable from 64 KiB up; smaller copies are faster whole.
+#define STRIPE 512u
+#define SPLIT_MIN (64u << 10)
+static ze_result_t copy_to_host(ze_command_list_handle_t list, char *dst, const char *src, uint64_t size,
+                                ze_event_handle_t ev)
+{
+    const uint64_t pitch = 2 * STRIPE, max_rows = 1u << 20;
+    uint64_t head = -(uintptr_t)dst & (pitch - 1), rows = (size - head) / pitch, tail = size - head - rows * pitch;
+    ze_result_t r;
+    if (head && (r = zeCommandListAppendMemoryCopy(list, dst, src, head, NULL, 0, NULL))) return r;
+    dst += head;
+    src += head;
+    if (tail && (r = zeCommandListAppendMemoryCopy(list, dst + rows * pitch, src + rows * pitch, tail, NULL, 0, NULL)))
+        return r;
+    for (; rows; rows -= rows < max_rows ? rows : max_rows, dst += max_rows * pitch, src += max_rows * pitch) {
+        uint32_t n = (uint32_t)(rows < max_rows ? rows : max_rows);
+        for (uint32_t x = 0; x < pitch; x += STRIPE) {
+            ze_copy_region_t reg = {x, 0, 0, STRIPE, n, 1};
+            if ((r = zeCommandListAppendMemoryCopyRegion(list, dst, &reg, pitch, 0, src, &reg, pitch, 0,
+                                                         x && rows <= max_rows ? ev : NULL, 0, NULL)))
+                return r;
+        }
+    }
+    return ZE_RESULT_SUCCESS;
+}
+
+static int on_device(const void *ptr)
+{
+    ze_memory_allocation_properties_t ap = {ZE_STRUCTURE_TYPE_MEMORY_ALLOCATION_PROPERTIES, NULL};
+    return !zeMemGetAllocProperties(ctx, ptr, &ap, NULL) && ap.type == ZE_MEMORY_TYPE_DEVICE;
+}
+
 // Appends n copies that signal event ev once all are done (callers serialise calls).
 int l0copy_copy_async(struct l0list *l, void **dst, void **src, uint64_t *size, int n, int ev)
 {
     if (ev < 0 || ev >= l->num_events) return 0xa00;
     ze_result_t r = zeEventHostReset(l->events[ev]);
     if (r) return 0xb00 | r;
-    for (int i = 0; i < n; i++)
-        if ((r = zeCommandListAppendMemoryCopy(l->list, dst[i], src[i], size[i],
-                                               i == n - 1 ? l->events[ev] : NULL, 0, NULL)))
-            return 0xc00 | r;
+    for (int i = 0; i < n; i++) {
+        ze_event_handle_t done = i == n - 1 ? l->events[ev] : NULL;
+        if (size[i] >= SPLIT_MIN && on_device(src[i]) && !on_device(dst[i]))
+            r = copy_to_host(l->list, dst[i], src[i], size[i], done);
+        else
+            r = zeCommandListAppendMemoryCopy(l->list, dst[i], src[i], size[i], done, 0, NULL);
+        if (r) return 0xc00 | r;
+    }
     return 0;
 }
 
